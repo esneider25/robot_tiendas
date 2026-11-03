@@ -2555,6 +2555,73 @@ Object.keys(bots).forEach(storeName => {
         botConfig.bot.sendMessage(chatId, `❌ Error crítico en el bot: ${e.message}`);
       }
     }
+
+    // ── COMANDO /reiniciar juego (REINICIO TOTAL DE KAI SURVIVOR / ARCADE A 0) ──
+    const incomingCmd = (msg.text || '').trim().toLowerCase();
+    if (
+      incomingCmd === '/reiniciar juego' ||
+      incomingCmd === '/reiniciar_juego' ||
+      incomingCmd === '/reset_juego' ||
+      incomingCmd === '/reset_game' ||
+      incomingCmd === 'reiniciar juego'
+    ) {
+      const chatId = msg.chat.id;
+      // Solo admin de AccessPlay
+      if (chatId.toString() !== botConfig.chatId.toString() && (!msg.from || msg.from.id.toString() !== botConfig.chatId.toString())) {
+        return;
+      }
+
+      // Solo aplica para AccessPlay
+      if (storeName !== 'AccessPlay') return;
+
+      const db = storeApps[storeName].database();
+      await botConfig.bot.sendMessage(chatId, "⏳ <b>Iniciando formateo total de Kai Survivor a 0 en Firebase...</b>", { parse_mode: 'HTML' });
+
+      try {
+        const usersSnap = await db.ref('users').once('value');
+        const users = usersSnap.val() || {};
+        const userCount = Object.keys(users).length;
+        const updates = {};
+
+        for (const u of Object.keys(users)) {
+          updates[`users/${u}/arcadeCoins`] = 0;
+          updates[`users/${u}/arcadeInventory`] = null;
+          updates[`users/${u}/arcadeMatches`] = null;
+          updates[`users/${u}/arcadeBestScore`] = null;
+          updates[`users/${u}/arcadeBestTime`] = null;
+        }
+
+        updates['arcade/weeks'] = null;
+        updates['arcade/active_matches'] = null;
+        updates['arcade/rate_limit'] = null;
+        updates['arcade/audit_claims'] = null;
+        updates['arcade/matches'] = null;
+        const now = Date.now();
+        const RESET_VERSION = 'v5_silkroad_reset_202611_c';
+        updates['arcade/global_reset_timestamp'] = now;
+        updates['arcade/global_reset_version'] = RESET_VERSION;
+
+        await db.ref().update(updates);
+
+        const replyMsg =
+          `🤖 <b>ROBOT DE TIENDA ACCESPLAY</b>\n\n` +
+          `🎮 <b>¡REINICIO TOTAL DE KAI SURVIVOR COMPLETADO!</b> 📱✨\n\n` +
+          `El juego ha sido formateado a 0 exitosamente como un teléfono de fábrica:\n` +
+          `• 🏆 <b>Top Rankings Semanales:</b> Reiniciados a 0.\n` +
+          `• 🪙 <b>Monedas Arcade:</b> ${userCount} cuentas reseteadas a 0 monedas.\n` +
+          `• ⚔️ <b>Progresos y Equipamiento:</b> Implantes, armaduras Silkroad e inventarios borrados a 0.\n` +
+          `• 🛡️ <b>Anti-Cheat:</b> Sesiones activas y cachés depurados.\n` +
+          `• 🏷️ <b>Versión Global:</b> ${RESET_VERSION}\n\n` +
+          `🚀 <i>¡Todos los jugadores comenzarán desde cero con la nueva actualización limpia!</i>`;
+
+        await botConfig.bot.sendMessage(chatId, replyMsg, { parse_mode: 'HTML' });
+        console.log(`✅ [AccessPlay] Reseteo total de Arcade completado. ${userCount} usuarios reseteados.`);
+      } catch (err) {
+        console.error(`❌ [AccessPlay] Error ejecutando reseteo total de Arcade:`, err);
+        await botConfig.bot.sendMessage(chatId, `❌ Error ejecutando reseteo: ${err.message}`);
+      }
+      return;
+    }
   });
 
   botConfig.bot.on('polling_error', (error) => {
