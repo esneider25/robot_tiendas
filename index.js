@@ -66,6 +66,76 @@ const accessPlayApp = admin.initializeApp({
 
 console.log('✅ Bases de datos conectadas.');
 
+// ── Helper Unificado: Notificación In-App + FCM Web Push ──
+function getStoreBaseUrl(appInstance) {
+  const name = (appInstance && appInstance.name) || '';
+  if (name === 'CandyStore') return 'https://candystore-zeta.vercel.app';
+  if (name === 'RecargaShark') return 'https://recargashark.vercel.app';
+  return 'https://acessplay.vercel.app';
+}
+
+async function sendPushFromBot(appInstance, uid, title, body, opts = {}) {
+  if (!appInstance || !uid || !title || !body) return;
+  try {
+    const tokenSnap = await appInstance.database().ref('users/' + uid + '/fcmTokens').once('value');
+    const tokensObj = tokenSnap.val();
+    if (!tokensObj || typeof tokensObj !== 'object') return;
+
+    const entries = Object.entries(tokensObj).filter(([, val]) => val && val.token);
+    if (entries.length === 0) return;
+
+    const baseUrl = getStoreBaseUrl(appInstance);
+    const targetUrl = opts.url || '/usuario.html';
+    const fullLink = targetUrl.startsWith('http') ? targetUrl : (baseUrl + targetUrl);
+
+    await Promise.allSettled(entries.map(async ([safeKey, val]) => {
+      try {
+        await appInstance.messaging().send({
+          token: val.token,
+          notification: { title: String(title), body: String(body) },
+          webpush: {
+            notification: {
+              title: String(title),
+              body: String(body),
+              icon: baseUrl + '/img/favicon-192.png',
+              badge: baseUrl + '/img/favicon-32.png',
+              tag: opts.tag || 'accesplay-order',
+              vibrate: [200, 100, 200]
+            },
+            fcmOptions: { link: fullLink }
+          },
+          data: {
+            url: targetUrl,
+            tag: opts.tag || 'accesplay-order',
+            title: String(title),
+            body: String(body)
+          }
+        });
+      } catch (err) {
+        if (err && (err.code === 'messaging/registration-token-not-registered' || err.code === 'messaging/invalid-registration-token')) {
+          await appInstance.database().ref('users/' + uid + '/fcmTokens/' + safeKey).remove().catch(() => {});
+        } else {
+          console.warn(`[Push] Error enviando FCM a ${uid}:`, err && err.message ? err.message : err);
+        }
+      }
+    }));
+  } catch (err) {
+    console.warn(`[Push] Error leyendo fcmTokens de ${uid}:`, err && err.message ? err.message : err);
+  }
+}
+
+async function notifyAndPushUser(appInstance, uid, { title, body, type = 'order', url = '/usuario.html', tag = 'accesplay-order' }) {
+  if (!appInstance || !uid || !title || !body) return;
+  await appInstance.database().ref('users/' + uid + '/notifications').push({
+    title,
+    body,
+    type,
+    timestamp: new Date().toISOString(),
+    read: false
+  });
+  await sendPushFromBot(appInstance, uid, title, body, { url, tag });
+}
+
 // ========================================
 // 3. CONFIGURAR LOS 3 BOTS DE TELEGRAM
 // ========================================
@@ -1080,12 +1150,12 @@ async function executeProcess(order, storeName, dbRef, preFetchedBuffer = null) 
                     body = `Tu pedido de ${order.productName || 'producto'} ha sido procesado con éxito.${apiRes.dbNote ? ` Nota: ${apiRes.dbNote}` : ''}`;
                 }
 
-                await appInstance.database().ref('users/' + order.userId + '/notifications').push({
-                    title: title,
-                    body: body,
-                    type: type,
-                    timestamp: new Date().toISOString(),
-                    read: false
+                await notifyAndPushUser(appInstance, order.userId, {
+                    title,
+                    body,
+                    type,
+                    url: `/index.html?view=tracking&order=${order.id}`,
+                    tag: 'order-' + order.id
                 }).catch(e => console.error('Error enviando notificación en auto-dispatch:', e));
                 console.log(`🔔 Notificación de ${apiRes.status} enviada al usuario ${order.userId} desde auto-dispatch`);
             }
@@ -1450,14 +1520,14 @@ async function autoApproveOrder(orderId, storeName, bankInfo) {
 
     try {
       if (orderData.userId) {
-        await appInstance.database().ref('users/' + orderData.userId + '/notifications').push({
+        await notifyAndPushUser(appInstance, orderData.userId, {
           title: orderData.productType === 'wallet-recharge' ? 'Recarga Exitosa 💵' : 'Pedido Completado ✅',
           body: orderData.productType === 'wallet-recharge'
             ? `Tu recarga de monedero por $${parseFloat(orderData.priceUsd||0).toFixed(2)} ha sido procesada con éxito.`
             : `Tu pedido de ${orderData.productName} ha sido procesado con éxito.${adminNote ? ` Nota: ${adminNote}` : ''}`,
           type: orderData.productType === 'wallet-recharge' ? 'wallet' : 'order',
-          timestamp: new Date().toISOString(),
-          read: false
+          url: `/index.html?view=tracking&order=${orderId}`,
+          tag: 'order-' + orderId
         });
       }
     } catch(e) { console.error('Error enviando notificación en autoApprove:', e); }
@@ -1472,12 +1542,12 @@ async function autoApproveOrder(orderId, storeName, bankInfo) {
   if (newStatus === 'rejected') {
     try {
       if (orderData.userId) {
-        await appInstance.database().ref('users/' + orderData.userId + '/notifications').push({
+        await notifyAndPushUser(appInstance, orderData.userId, {
           title: 'Pedido Rechazado ❌',
           body: `Tu pedido de ${orderData.productName || 'producto'} ha sido rechazado. Nota: ${adminNote || 'Rechazado por API'}`,
           type: 'order',
-          timestamp: new Date().toISOString(),
-          read: false
+          url: `/index.html?view=tracking&order=${orderId}`,
+          tag: 'order-' + orderId
         });
       }
     } catch (e) { console.error('Error enviando notificación de rechazo en autoApprove:', e); }
@@ -1486,12 +1556,12 @@ async function autoApproveOrder(orderId, storeName, bankInfo) {
   if (newStatus === 'processing') {
     try {
       if (orderData.userId) {
-        await appInstance.database().ref('users/' + orderData.userId + '/notifications').push({
+        await notifyAndPushUser(appInstance, orderData.userId, {
           title: 'Pedido en Proceso ⚙️',
           body: `Tu pedido de ${orderData.productName || 'producto'} ahora está: PROCESANDO ⚙️.`,
           type: 'order',
-          timestamp: new Date().toISOString(),
-          read: false
+          url: `/index.html?view=tracking&order=${orderId}`,
+          tag: 'order-' + orderId
         });
       }
     } catch (e) { console.error('Error enviando notificación de proceso en autoApprove:', e); }
@@ -2716,23 +2786,23 @@ Object.keys(bots).forEach(storeName => {
             await appInstance.database().ref('tournament_metadata/participants').transaction(c => (c || 0) + countAddition);
             
             if (pData.uid) {
-              await appInstance.database().ref('users/' + pData.uid + '/notifications').push({
+              await notifyAndPushUser(appInstance, pData.uid, {
                 title: 'Inscripción Aprobada ✅',
                 body: `Tu pago ha sido verificado y tu cupo está asegurado en el torneo.`,
                 type: 'tournament',
-                timestamp: new Date().toISOString(),
-                read: false
+                url: '/usuario.html#tournaments',
+                tag: 'tournament-' + tId
               });
             }
           } else {
             await pRef.update({ paymentStatus: 'rejected' });
             if (pData.uid) {
-              await appInstance.database().ref('users/' + pData.uid + '/notifications').push({
+              await notifyAndPushUser(appInstance, pData.uid, {
                 title: 'Inscripción Rechazada ❌',
                 body: `Hubo un problema con el pago de tu inscripción. Por favor contacta a soporte.`,
                 type: 'tournament',
-                timestamp: new Date().toISOString(),
-                read: false
+                url: '/usuario.html#tournaments',
+                tag: 'tournament-' + tId
               });
             }
           }
@@ -2776,12 +2846,12 @@ Object.keys(bots).forEach(storeName => {
             
             // Notificar
             if (wData.userId) {
-              await appInstance.database().ref('users/' + wData.userId + '/notifications').push({
+              await notifyAndPushUser(appInstance, wData.userId, {
                 title: 'Retiro Aprobado ✅',
                 body: `Tu solicitud de retiro de $${wData.amountUsd} USD ha sido completada y enviada a tu cuenta.`,
                 type: 'withdrawal',
-                timestamp: new Date().toISOString(),
-                read: false
+                url: '/usuario.html',
+                tag: 'withdrawal-' + wId
               });
             }
           } else {
@@ -2804,12 +2874,12 @@ Object.keys(bots).forEach(storeName => {
                 });
               }
 
-              await appInstance.database().ref('users/' + wData.userId + '/notifications').push({
+              await notifyAndPushUser(appInstance, wData.userId, {
                 title: 'Retiro Rechazado ❌',
                 body: `Tu solicitud de retiro fue rechazada. Los fondos han sido devueltos a tu saldo disponible.`,
                 type: 'withdrawal',
-                timestamp: new Date().toISOString(),
-                read: false
+                url: '/usuario.html',
+                tag: 'withdrawal-' + wId
               });
             }
           }
@@ -2908,14 +2978,14 @@ Object.keys(bots).forEach(storeName => {
           try {
             if (orderData.userId) {
               const isWallet = orderData.productType === 'wallet-recharge';
-              await appInstance.database().ref('users/' + orderData.userId + '/notifications').push({
+              await notifyAndPushUser(appInstance, orderData.userId, {
                 title: isWallet ? 'Recarga Rechazada ❌' : 'Pedido Rechazado ❌',
                 body: isWallet 
                   ? `Tu solicitud de recarga de monedero por $${parseFloat(orderData.priceUsd||0).toFixed(2)} ha sido rechazada. Nota: ${rejectMsg}`
                   : `Tu pedido de ${orderData.productName} ha sido rechazado. Nota: ${rejectMsg}`,
                 type: isWallet ? 'wallet' : 'order',
-                timestamp: new Date().toISOString(),
-                read: false
+                url: `/index.html?view=tracking&order=${orderData.id}`,
+                tag: 'order-' + orderData.id
               });
               console.log(`🔔 Notificación de rechazo enviada al usuario ${orderData.userId}`);
             }
@@ -3047,12 +3117,12 @@ Object.keys(bots).forEach(storeName => {
             
             try {
               if (orderData.userId) {
-                await appInstance.database().ref('users/' + orderData.userId + '/notifications').push({
+                await notifyAndPushUser(appInstance, orderData.userId, {
                   title: orderData.productType === 'wallet-recharge' ? 'Recarga Exitosa 💵' : 'Pedido Completado ✅',
                   body: orderData.productType === 'wallet-recharge' ? `Tu recarga de monedero por $${parseFloat(orderData.priceUsd||0).toFixed(2)} ha sido procesada con éxito.` : `Tu pedido de ${orderData.productName} ha sido procesado con éxito.${adminNote ? ` Nota: ${adminNote}` : ''}`,
                   type: orderData.productType === 'wallet-recharge' ? 'wallet' : 'order',
-                  timestamp: new Date().toISOString(),
-                  read: false
+                  url: `/index.html?view=tracking&order=${orderId}`,
+                  tag: 'order-' + orderId
                 });
                 console.log(`🔔 Notificación de aprobación enviada al usuario ${orderData.userId}`);
               }
@@ -3067,12 +3137,12 @@ Object.keys(bots).forEach(storeName => {
           if (newStatus === 'rejected') {
             try {
               if (orderData.userId) {
-                await appInstance.database().ref('users/' + orderData.userId + '/notifications').push({
+                await notifyAndPushUser(appInstance, orderData.userId, {
                   title: 'Pedido Rechazado ❌',
                   body: `Tu pedido de ${orderData.productName || 'producto'} ha sido rechazado. Nota: ${adminNote || 'Rechazado por API'}`,
                   type: 'order',
-                  timestamp: new Date().toISOString(),
-                  read: false
+                  url: `/index.html?view=tracking&order=${orderId}`,
+                  tag: 'order-' + orderId
                 });
                 console.log(`🔔 Notificación de RECHAZO (API) enviada al usuario ${orderData.userId}`);
               }
@@ -3084,12 +3154,12 @@ Object.keys(bots).forEach(storeName => {
           if (newStatus === 'processing') {
             try {
               if (orderData.userId) {
-                await appInstance.database().ref('users/' + orderData.userId + '/notifications').push({
+                await notifyAndPushUser(appInstance, orderData.userId, {
                   title: 'Pedido en Proceso ⚙️',
                   body: `Tu pedido de ${orderData.productName || 'producto'} ahora está: PROCESANDO ⚙️.`,
                   type: 'order',
-                  timestamp: new Date().toISOString(),
-                  read: false
+                  url: `/index.html?view=tracking&order=${orderId}`,
+                  tag: 'order-' + orderId
                 });
                 console.log(`🔔 Notificación de PROCESANDO enviada al usuario ${orderData.userId}`);
               }
@@ -3514,12 +3584,12 @@ async function updateOrderAndTelegram(dbRef, newStatus, adminNote, buttonText, b
                     body = `Tu pedido de ${orderData.productName || 'producto'} ha sido procesado con éxito.${adminNote ? ` Nota: ${adminNote}` : ''}`;
                 }
 
-                await appInstance.database().ref('users/' + orderData.userId + '/notifications').push({
-                    title: title,
-                    body: body,
-                    type: type,
-                    timestamp: new Date().toISOString(),
-                    read: false
+                await notifyAndPushUser(appInstance, orderData.userId, {
+                    title,
+                    body,
+                    type,
+                    url: `/index.html?view=tracking&order=${orderId}`,
+                    tag: 'order-' + orderId
                 });
                 console.log(`🔔 Notificación de ${newStatus} enviada al usuario ${orderData.userId} desde background polling`);
             }
