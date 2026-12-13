@@ -615,7 +615,7 @@ function isSuspiciousOrder(order) {
   const fieldsToCheck = [
     order.gameId, order.playerName, order.customerContact,
     order.accountEmail, order.productName, order.packageLabel,
-    order.adminNote, order.id
+    order.adminNote, order.id, order.groupPurchaseId
   ];
   for (const field of fieldsToCheck) {
     if (!field || typeof field !== 'string') continue;
@@ -755,26 +755,85 @@ function isReferenceMatch(refA, refB) {
   return false;
 }
 
-function getExpectedPaymentBs(order) {
-  if (order && order.groupPurchaseId && (order.groupPurchaseTotal || 1) > 1) {
-    if (order.groupTotalBs !== undefined && order.groupTotalBs !== null && !isNaN(parseFloat(order.groupTotalBs))) {
-      return parseFloat(order.groupTotalBs);
-    }
-    return parseFloat(order.priceBs || 0) * (parseInt(order.groupPurchaseTotal, 10) || 1);
+function escapeTelegramHtml(text) {
+  if (!text) return text;
+  return String(text).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+function isValidGroupPurchaseId(groupId) {
+  return typeof groupId === 'string' && /^[A-Za-z0-9_-]{4,40}$/.test(groupId);
+}
+
+function isLegitimateGroupSibling(baseOrder, candidateOrder) {
+  if (!baseOrder || !candidateOrder) return false;
+  if (!isValidGroupPurchaseId(baseOrder.groupPurchaseId) || candidateOrder.groupPurchaseId !== baseOrder.groupPurchaseId) {
+    return false;
   }
-  return parseFloat(order?.priceBs || 0);
+  const baseUid = baseOrder.userId || null;
+  const candUid = candidateOrder.userId || null;
+  if (baseUid !== candUid) return false;
+
+  // Coincidencia de captura / hash cuando ambos tienen imagen
+  if (baseOrder.imageHash && candidateOrder.imageHash && baseOrder.imageHash !== candidateOrder.imageHash) {
+    return false;
+  }
+  if (baseOrder.screenshot && candidateOrder.screenshot && baseOrder.screenshot !== candidateOrder.screenshot) {
+    return false;
+  }
+
+  // Para invitados sin UID, exigir evidencia compartida (misma captura, hash o contacto)
+  if (!baseUid) {
+    const sharesProof =
+      (baseOrder.screenshot && candidateOrder.screenshot === baseOrder.screenshot) ||
+      (baseOrder.imageHash && candidateOrder.imageHash === baseOrder.imageHash) ||
+      (baseOrder.customerContact && candidateOrder.customerContact === baseOrder.customerContact);
+    if (!sharesProof) return false;
+  }
+
+  // Ventana máxima de 10 minutos entre órdenes del mismo lote
+  if (baseOrder.createdAt && candidateOrder.createdAt) {
+    const t1 = new Date(baseOrder.createdAt).getTime();
+    const t2 = new Date(candidateOrder.createdAt).getTime();
+    if (!isNaN(t1) && !isNaN(t2) && Math.abs(t1 - t2) > 10 * 60 * 1000) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function getExpectedPaymentBs(order, siblingOrders = []) {
+  const unitBs = Math.max(0, parseFloat(order?.priceBs || 0) || 0);
+  const groupTotal = Math.max(1, Math.min(10, parseInt(order?.groupPurchaseTotal, 10) || 1));
+  if (order && isValidGroupPurchaseId(order.groupPurchaseId) && groupTotal > 1) {
+    const clientTotalBs = Math.max(0, parseFloat(order.groupTotalBs || 0) || 0);
+    const multipliedBs = unitBs * groupTotal;
+    const siblingsSumBs = (Array.isArray(siblingOrders) && siblingOrders.length > 0)
+      ? unitBs + siblingOrders.reduce((sum, s) => sum + Math.max(0, parseFloat(s?.priceBs || 0) || 0), 0)
+      : 0;
+    return Math.max(clientTotalBs, multipliedBs, siblingsSumBs);
+  }
+  return unitBs;
 }
 
 function canReuseVaultEntryForGroup(vaultEntry, order) {
   if (!vaultEntry) return false;
   if (!vaultEntry.used) return true;
-  if (!order || !order.groupPurchaseId || vaultEntry.matchedGroup !== order.groupPurchaseId) return false;
+  if (!order || !isValidGroupPurchaseId(order.groupPurchaseId) || vaultEntry.matchedGroup !== order.groupPurchaseId) return false;
   if ((vaultEntry.matchedUserId || null) !== (order.userId || null)) return false;
+  if (vaultEntry.matchedImageHash && order.imageHash && vaultEntry.matchedImageHash !== order.imageHash) return false;
+  if (vaultEntry.matchedScreenshot && order.screenshot && vaultEntry.matchedScreenshot !== order.screenshot) return false;
+  if (!order.userId) {
+    const sharesProof =
+      (vaultEntry.matchedScreenshot && order.screenshot === vaultEntry.matchedScreenshot) ||
+      (vaultEntry.matchedImageHash && order.imageHash === vaultEntry.matchedImageHash) ||
+      (vaultEntry.matchedContact && order.customerContact === vaultEntry.matchedContact);
+    if (!sharesProof) return false;
+  }
   const matchedOrders = vaultEntry.matchedOrders || {};
   if (matchedOrders[order.id]) return false;
-  const maxAllowed = parseInt(vaultEntry.groupExpectedCount || order.groupPurchaseTotal || 1, 10);
+  const maxAllowed = Math.max(1, Math.min(10, parseInt(vaultEntry.groupExpectedCount || order.groupPurchaseTotal || 1, 10) || 1));
   if (Object.keys(matchedOrders).length >= maxAllowed) return false;
-  if (vaultEntry.timestamp && Math.abs(Date.now() - vaultEntry.timestamp) > 30 * 60 * 1000) return false;
+  if (vaultEntry.timestamp && Math.abs(Date.now() - vaultEntry.timestamp) > 15 * 60 * 1000) return false;
   return true;
 }
 
@@ -785,8 +844,8 @@ function buildOrderPendingMarkup(order, storeConfig) {
       { text: '❌ Rechazar', callback_data: `reject_${order.id}` }
     ]
   ];
-  const groupTotal = parseInt(order.groupPurchaseTotal, 10) || 1;
-  if (order.groupPurchaseId && groupTotal > 1) {
+  const groupTotal = Math.max(1, Math.min(10, parseInt(order.groupPurchaseTotal, 10) || 1));
+  if (isValidGroupPurchaseId(order.groupPurchaseId) && groupTotal > 1) {
     rows.push([
       { text: `✅✅ Aprobar Grupo (${groupTotal})`, callback_data: `approvegrp_${order.groupPurchaseId}` },
       { text: `❌❌ Rechazar Grupo`, callback_data: `rejectgrp_${order.groupPurchaseId}_${order.id}` }
@@ -888,14 +947,16 @@ async function processNewOrder(orderId, storeName, appInstance, eventType) {
             const refMatch = orderRefs.some(r => r === vaultRefStr);
             if (!refMatch) continue;
 
-            // Verificar monto: pagó al menos el 99% del precio total (del grupo si es compra múltiple)
+            // Verificar monto: nunca auto-aprobar si expectedBs <= 0; exigir >= 99% del total esperado
             const expectedBs = getExpectedPaymentBs(order);
-            if (expectedBs > 0) {
-              const minAcceptable = expectedBs * 0.99; // 1% menos permitido
-              if (vaultEntry.amountBs < minAcceptable) {
-                console.log(`⚠️ [AccessPlay] Vault ref ${vaultRefStr} coincide con #${orderId} pero monto insuficiente: Banco=Bs.${vaultEntry.amountBs} vs Mínimo=Bs.${minAcceptable.toFixed(2)}`);
-                continue;
-              }
+            if (expectedBs <= 0) {
+              console.warn(`🚨 [Seguridad] #${orderId} tiene expectedBs=${expectedBs} <= 0. Saltando auto-aprobación bancaria.`);
+              continue;
+            }
+            const minAcceptable = expectedBs * 0.99; // 1% menos permitido
+            if (vaultEntry.amountBs < minAcceptable) {
+              console.log(`⚠️ [AccessPlay] Vault ref ${vaultRefStr} coincide con #${orderId} pero monto insuficiente: Banco=Bs.${vaultEntry.amountBs} vs Mínimo=Bs.${minAcceptable.toFixed(2)}`);
+              continue;
             }
 
             // ¡Match! Pago adelantado encontrado
@@ -906,9 +967,12 @@ async function processNewOrder(orderId, storeName, appInstance, eventType) {
               await vaultRef.child(vaultKey).update({
                 used: true,
                 matchedOrder: orderId,
-                matchedGroup: order.groupPurchaseId || null,
-                groupExpectedCount: parseInt(order.groupPurchaseTotal, 10) || 1,
+                matchedGroup: isValidGroupPurchaseId(order.groupPurchaseId) ? order.groupPurchaseId : null,
+                groupExpectedCount: Math.max(1, Math.min(10, parseInt(order.groupPurchaseTotal, 10) || 1)),
                 matchedUserId: order.userId || null,
+                matchedScreenshot: order.screenshot || null,
+                matchedImageHash: order.imageHash || null,
+                matchedContact: order.customerContact || null,
                 matchedOrders: { [orderId]: true }
               });
             } else {
@@ -1021,6 +1085,7 @@ async function executeProcess(order, storeName, dbRef, preFetchedBuffer = null) 
   
   let duplicateOrders = [];
   let siblingOrders = [];
+  let siblingOrdersData = [];
   let exifrWarning = '';
 
   if (imageBuffer) {
@@ -1056,101 +1121,18 @@ async function executeProcess(order, storeName, dbRef, preFetchedBuffer = null) 
 
   if (finalOcrNumbers.length > 0) {
     await dbRef.update({ ocrNumbers: finalOcrNumbers });
-    
-    // ── Revisar bank_vault usando los números del OCR ──
-    if (global.isAutomationEnabled && storeName === 'AccessPlay' && order.status === 'pending' && order.paymentMethodId !== 'wallet') {
-      try {
-        const vaultBaseRef = storeApps[storeName].database().ref('bank_vault');
-        const unusedSnap = await vaultBaseRef.orderByChild('used').equalTo(false).once('value');
-        let vaultEntries = unusedSnap.val() || {};
-
-        let matchedVault = null;
-        for (const [vaultKey, vaultEntry] of Object.entries(vaultEntries)) {
-          const vaultRefStr = String(vaultEntry.ref || '').trim();
-          if (finalOcrNumbers.some(ocrRef => isReferenceMatch(vaultRefStr, ocrRef))) {
-            matchedVault = { vaultKey, vaultEntry, vaultRefStr };
-            break;
-          }
-        }
-
-        // Si es parte de una compra múltiple (groupPurchaseId), revisar si un hermano ya usó la entrada del baúl
-        if (!matchedVault && order.groupPurchaseId) {
-          const allVaultSnap = await vaultBaseRef.once('value');
-          const allVaultEntries = allVaultSnap.val() || {};
-          for (const [vaultKey, vaultEntry] of Object.entries(allVaultEntries)) {
-            if (!canReuseVaultEntryForGroup(vaultEntry, order)) continue;
-            const vaultRefStr = String(vaultEntry.ref || '').trim();
-            if (finalOcrNumbers.some(ocrRef => isReferenceMatch(vaultRefStr, ocrRef))) {
-              matchedVault = { vaultKey, vaultEntry, vaultRefStr };
-              break;
-            }
-          }
-        }
-
-        if (matchedVault) {
-          const { vaultKey, vaultEntry, vaultRefStr } = matchedVault;
-          console.log(`🏦✅ [AccessPlay] Pago encontrado en vault (tras OCR) para pedido #${order.id} (Ref: ${vaultRefStr})`);
-
-          const expectedBs = getExpectedPaymentBs(order);
-          const minAcceptable = expectedBs * 0.99; // Tolerancia 1%
-
-          const bankInfo = {
-            ref: vaultEntry.ref,
-            amountBs: vaultEntry.amountBs,
-            type: vaultEntry.type || 'desconocido',
-            name: vaultEntry.name || null,
-            phone: vaultEntry.phone || null
-          };
-
-          const isInsufficient = !!vaultEntry.rejectedReason || (expectedBs > 0 && vaultEntry.amountBs < minAcceptable);
-
-          // Marcar como usada (o vincular este hermano al grupo ya verificado)
-          if (!vaultEntry.used) {
-            await vaultBaseRef.child(vaultKey).update({
-              used: true,
-              matchedOrder: order.id,
-              matchedGroup: order.groupPurchaseId || null,
-              groupExpectedCount: parseInt(order.groupPurchaseTotal, 10) || 1,
-              matchedUserId: order.userId || null,
-              matchedOrders: { [order.id]: true },
-              rejectedReason: isInsufficient ? 'Monto insuficiente' : null
-            });
-          } else {
-            await vaultBaseRef.child(`${vaultKey}/matchedOrders/${order.id}`).set(true);
-          }
-          await dbRef.update({ botProcessed: true });
-
-          if (isInsufficient) {
-            // Pago insuficiente -> Rechazar
-            console.log(`⚠️ [AccessPlay] Monto insuficiente: Banco=Bs.${vaultEntry.amountBs} vs Mínimo=Bs.${minAcceptable.toFixed(2)}. Auto-rechazando.`);
-            order.status = 'rejected';
-            order.rejectReason = 'Monto insuficiente';
-            await dbRef.update({
-              status: 'rejected',
-              rejectReason: 'Monto insuficiente',
-              adminNote: `Rechazado auto: Pago insuficiente (Recibido Bs.${vaultEntry.amountBs}, Esperado Bs.${expectedBs.toFixed(2)})`
-            });
-          } else {
-            // Monto correcto -> Aprobar
-            await autoApproveOrder(order.id, 'AccessPlay', bankInfo);
-            const refreshedAfterVault = await dbRef.once('value');
-            if (refreshedAfterVault.val()) order = refreshedAfterVault.val();
-          }
-        }
-      } catch (e) {
-        console.error(`Error revisando bank_vault tras OCR para #${order.id}:`, e);
-      }
-    }
 
     // Buscar si esta referencia ya existe en otros pedidos (últimos 150 pedidos)
+    // Se ejecuta antes de bank_vault para tener los hermanos validados y calcular el monto grupal real
     try {
       const snap = await dbRef.parent.orderByChild('createdAt').limitToLast(150).once('value');
       const allOrders = snap.val() || {};
       for (const [key, oldOrder] of Object.entries(allOrders)) {
         if (key === order.id) continue;
-        // Misma compra múltiple (función 1-5 o recarga masiva): NO es fraude
-        if (order.groupPurchaseId && oldOrder.groupPurchaseId === order.groupPurchaseId) {
+        // Misma compra múltiple legítima (mismo UID, captura/contacto y ventana temporal): NO es fraude
+        if (isLegitimateGroupSibling(order, oldOrder)) {
           siblingOrders.push(key);
+          siblingOrdersData.push(oldOrder);
           continue;
         }
         if (oldOrder.ocrNumbers && Array.isArray(oldOrder.ocrNumbers)) {
@@ -1162,6 +1144,98 @@ async function executeProcess(order, storeName, dbRef, preFetchedBuffer = null) 
       }
     } catch (e) {
       console.error('Error buscando duplicados:', e);
+    }
+    
+    // ── Revisar bank_vault usando los números del OCR ──
+    if (global.isAutomationEnabled && storeName === 'AccessPlay' && order.status === 'pending' && order.paymentMethodId !== 'wallet') {
+      try {
+        const expectedBs = getExpectedPaymentBs(order, siblingOrdersData);
+        if (expectedBs <= 0) {
+          console.warn(`🚨 [Seguridad] #${order.id} tiene expectedBs=${expectedBs} <= 0. Se omite auto-aprobación bancaria.`);
+        } else {
+          const vaultBaseRef = storeApps[storeName].database().ref('bank_vault');
+          const unusedSnap = await vaultBaseRef.orderByChild('used').equalTo(false).once('value');
+          let vaultEntries = unusedSnap.val() || {};
+
+          let matchedVault = null;
+          for (const [vaultKey, vaultEntry] of Object.entries(vaultEntries)) {
+            const vaultRefStr = String(vaultEntry.ref || '').trim();
+            if (finalOcrNumbers.some(ocrRef => isReferenceMatch(vaultRefStr, ocrRef))) {
+              matchedVault = { vaultKey, vaultEntry, vaultRefStr };
+              break;
+            }
+          }
+
+          // Si es parte de una compra múltiple válida (groupPurchaseId), revisar si un hermano ya usó la entrada del baúl
+          if (!matchedVault && isValidGroupPurchaseId(order.groupPurchaseId)) {
+            const allVaultSnap = await vaultBaseRef.once('value');
+            const allVaultEntries = allVaultSnap.val() || {};
+            for (const [vaultKey, vaultEntry] of Object.entries(allVaultEntries)) {
+              if (!canReuseVaultEntryForGroup(vaultEntry, order)) continue;
+              const vaultRefStr = String(vaultEntry.ref || '').trim();
+              if (finalOcrNumbers.some(ocrRef => isReferenceMatch(vaultRefStr, ocrRef))) {
+                matchedVault = { vaultKey, vaultEntry, vaultRefStr };
+                break;
+              }
+            }
+          }
+
+          if (matchedVault) {
+            const { vaultKey, vaultEntry, vaultRefStr } = matchedVault;
+            console.log(`🏦✅ [AccessPlay] Pago encontrado en vault (tras OCR) para pedido #${order.id} (Ref: ${vaultRefStr})`);
+
+            const minAcceptable = expectedBs * 0.99; // Tolerancia 1%
+
+            const bankInfo = {
+              ref: vaultEntry.ref,
+              amountBs: vaultEntry.amountBs,
+              type: vaultEntry.type || 'desconocido',
+              name: vaultEntry.name || null,
+              phone: vaultEntry.phone || null
+            };
+
+            const isInsufficient = !!vaultEntry.rejectedReason || vaultEntry.amountBs < minAcceptable;
+
+            // Marcar como usada (o vincular este hermano al grupo ya verificado)
+            if (!vaultEntry.used) {
+              await vaultBaseRef.child(vaultKey).update({
+                used: true,
+                matchedOrder: order.id,
+                matchedGroup: isValidGroupPurchaseId(order.groupPurchaseId) ? order.groupPurchaseId : null,
+                groupExpectedCount: Math.max(1, Math.min(10, parseInt(order.groupPurchaseTotal, 10) || 1)),
+                matchedUserId: order.userId || null,
+                matchedScreenshot: order.screenshot || null,
+                matchedImageHash: order.imageHash || null,
+                matchedContact: order.customerContact || null,
+                matchedOrders: { [order.id]: true },
+                rejectedReason: isInsufficient ? 'Monto insuficiente' : null
+              });
+            } else {
+              await vaultBaseRef.child(`${vaultKey}/matchedOrders/${order.id}`).set(true);
+            }
+            await dbRef.update({ botProcessed: true });
+
+            if (isInsufficient) {
+              // Pago insuficiente -> Rechazar
+              console.log(`⚠️ [AccessPlay] Monto insuficiente: Banco=Bs.${vaultEntry.amountBs} vs Mínimo=Bs.${minAcceptable.toFixed(2)}. Auto-rechazando.`);
+              order.status = 'rejected';
+              order.rejectReason = 'Monto insuficiente';
+              await dbRef.update({
+                status: 'rejected',
+                rejectReason: 'Monto insuficiente',
+                adminNote: `Rechazado auto: Pago insuficiente (Recibido Bs.${vaultEntry.amountBs}, Esperado Bs.${expectedBs.toFixed(2)})`
+              });
+            } else {
+              // Monto correcto -> Aprobar
+              await autoApproveOrder(order.id, 'AccessPlay', bankInfo);
+              const refreshedAfterVault = await dbRef.once('value');
+              if (refreshedAfterVault.val()) order = refreshedAfterVault.val();
+            }
+          }
+        }
+      } catch (e) {
+        console.error(`Error revisando bank_vault tras OCR para #${order.id}:`, e);
+      }
     }
   }
 
@@ -1256,7 +1330,7 @@ async function executeProcess(order, storeName, dbRef, preFetchedBuffer = null) 
     }
   }
 
-  await sendTelegramNotification(order, storeName, finalOcrNumbers, imageBuffer, duplicateOrders, exifrWarning, dbRef, siblingOrders);
+  await sendTelegramNotification(order, storeName, finalOcrNumbers, imageBuffer, duplicateOrders, exifrWarning, dbRef, siblingOrders, siblingOrdersData);
 
   if (order.status === 'processing' && order.paymentMethodId === 'wallet') {
       console.log(`[${storeName}] Pedido #${order.id} de monedero quedó PROCESANDO. Iniciando Polling automático.`);
@@ -1277,64 +1351,64 @@ async function executeProcess(order, storeName, dbRef, preFetchedBuffer = null) 
 // 6. ENVIAR A TELEGRAM
 // ========================================
 
-async function sendTelegramNotification(order, storeName, ocrResult, imageBuffer, duplicateOrders = [], exifrWarning = '', dbRef = null, siblingOrders = []) {
+async function sendTelegramNotification(order, storeName, ocrResult, imageBuffer, duplicateOrders = [], exifrWarning = '', dbRef = null, siblingOrders = [], siblingOrdersData = []) {
   const storeConfig = bots[storeName];
   if (!storeConfig || !storeConfig.bot || !storeConfig.chatId) {
     console.error(`❌ Faltan datos de Telegram para ${storeName}`);
     return;
   }
 
-  // Función para escapar caracteres HTML conflictivos
-  const escapeHtml = (text) => {
-    if (!text) return text;
-    return String(text).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-  };
+  const escapeHtml = escapeTelegramHtml;
 
   // Armar el mensaje
-  const groupTotal = parseInt(order.groupPurchaseTotal, 10) || 1;
-  const isGroupPurchase = !!(order.groupPurchaseId && groupTotal > 1);
+  const groupTotal = Math.max(1, Math.min(10, parseInt(order.groupPurchaseTotal, 10) || 1));
+  const groupIndex = Math.max(1, Math.min(groupTotal, parseInt(order.groupPurchaseIndex, 10) || 1));
+  const isGroupPurchase = !!(isValidGroupPurchaseId(order.groupPurchaseId) && groupTotal > 1);
 
-  let msg = `${storeConfig.emoji} <b>NUEVO PEDIDO [${storeName.toUpperCase()}] — #${order.id}</b>\n`;
+  let msg = `${storeConfig.emoji} <b>NUEVO PEDIDO [${storeName.toUpperCase()}] — #${escapeHtml(order.id)}</b>\n`;
   if (isGroupPurchase) {
-    msg += `📦 <b>COMPRA MÚLTIPLE (${order.groupPurchaseIndex || 1} de ${groupTotal})</b> · Grupo: <code>${order.groupPurchaseId}</code>\n`;
+    msg += `📦 <b>COMPRA MÚLTIPLE (${groupIndex} de ${groupTotal})</b> · Grupo: <code>${escapeHtml(order.groupPurchaseId)}</code>\n`;
   }
   msg += `👤 <b>Jugador/Cliente:</b> ${escapeHtml(order.playerName || order.customerContact || 'ㅤ')}\n`;
   msg += `🆔 <b>ID / Correo:</b> <code>${escapeHtml(order.gameId || order.accountEmail || 'N/A')}</code>\n`;
   msg += `🔥 <b>Producto:</b> ${escapeHtml(order.productName)} (${escapeHtml(order.packageLabel)})\n`;
-  let montoText = `$${(order.priceUsd || 0).toFixed(2)} USD`;
+  let montoText = `$${(parseFloat(order.priceUsd) || 0).toFixed(2)} USD`;
   if (order.priceBs) {
     montoText += ` | Bs. ${parseFloat(order.priceBs).toFixed(2)}`;
   }
   msg += `💰 <b>${isGroupPurchase ? 'Monto este pedido' : 'Monto'}:</b> ${montoText}\n`;
   if (isGroupPurchase) {
-    const gTotalUsd = (order.groupTotalUsd !== undefined && order.groupTotalUsd !== null)
-      ? parseFloat(order.groupTotalUsd)
-      : (order.priceUsd || 0) * groupTotal;
-    const gTotalBs = getExpectedPaymentBs(order);
+    const unitUsd = Math.max(0, parseFloat(order.priceUsd || 0) || 0);
+    const clientTotalUsd = Math.max(0, parseFloat(order.groupTotalUsd || 0) || 0);
+    const siblingsSumUsd = Array.isArray(siblingOrdersData) && siblingOrdersData.length > 0
+      ? unitUsd + siblingOrdersData.reduce((sum, s) => sum + Math.max(0, parseFloat(s?.priceUsd || 0) || 0), 0)
+      : 0;
+    const gTotalUsd = Math.max(clientTotalUsd, unitUsd * groupTotal, siblingsSumUsd);
+    const gTotalBs = getExpectedPaymentBs(order, siblingOrdersData);
     msg += `💳 <b>TOTAL COMPROBANTE (${groupTotal}x):</b> <b>$${gTotalUsd.toFixed(2)} USD${gTotalBs ? ` | Bs. ${gTotalBs.toFixed(2)}` : ''}</b>\n`;
   }
   
   if (order.discountCode) {
-    msg += `🎁 <b>Descuento:</b> ${order.discountCode}\n`;
+    msg += `🎁 <b>Descuento:</b> ${escapeHtml(order.discountCode)}\n`;
   }
 
   const isManual = !!(order.manualRef || (!order.screenshot && order.ocrNumbers && order.ocrNumbers.length > 0));
   let refText = 'No detectado / Ver foto';
   if (ocrResult && ocrResult.length > 0) {
-    refText = ocrResult.join(', ') + (isManual ? ' ✍️ (Manual)' : '');
+    refText = escapeHtml(ocrResult.join(', ')) + (isManual ? ' ✍️ (Manual)' : '');
   }
   msg += `🔢 <b>Referencia Leída (OCR):</b> <code>${refText}</code>\n`;
 
   if (isGroupPurchase && siblingOrders.length > 0) {
-    msg += `🔗 <b>Comprobante compartido con:</b> <code>${siblingOrders.join(', ')}</code> <i>(compra múltiple válida)</i>\n`;
+    msg += `🔗 <b>Comprobante compartido con:</b> <code>${escapeHtml(siblingOrders.join(', '))}</code> <i>(compra múltiple válida)</i>\n`;
   }
   
   if (duplicateOrders.length > 0) {
-    msg += `🚨 <b>¡ALERTA DE FRAUDE!</b> Esta referencia ya fue usada en: <b>${duplicateOrders.join(', ')}</b>\n`;
+    msg += `🚨 <b>¡ALERTA DE FRAUDE!</b> Esta referencia ya fue usada en: <b>${escapeHtml(duplicateOrders.join(', '))}</b>\n`;
   }
 
   if (exifrWarning !== '') {
-    msg += `🚨 <b>¡ALERTA EXIF!</b> ${exifrWarning}\n`;
+    msg += `🚨 <b>¡ALERTA EXIF!</b> ${escapeHtml(exifrWarning)}\n`;
   }
 
   msg += `🏦 <b>Método:</b> ${order.paymentMethodName || 'Desconocido'}\n`;
@@ -2277,8 +2351,8 @@ function startListening() {
           const refMatches = orderRefs.some(r => isReferenceMatch(r, parsed.ref));
           if (!refMatches) continue;
 
-          const groupEntries = order.groupPurchaseId
-            ? Object.entries(recentOrders).filter(([, o]) => o && o.groupPurchaseId === order.groupPurchaseId && o.status !== 'rejected')
+          const groupEntries = isValidGroupPurchaseId(order.groupPurchaseId)
+            ? Object.entries(recentOrders).filter(([k, o]) => o && o.status !== 'rejected' && (k === orderId || isLegitimateGroupSibling(order, o)))
             : [[orderId, order]];
           const pendingEntries = groupEntries.filter(([, o]) => o.status === 'pending');
 
@@ -2292,7 +2366,7 @@ function startListening() {
               name: parsed.name || null,
               phone: parsed.phone || null,
               matchedOrder: orderId,
-              matchedGroup: order.groupPurchaseId || null,
+              matchedGroup: isValidGroupPurchaseId(order.groupPurchaseId) ? order.groupPurchaseId : null,
               used: true, // ¡Clave para evitar doble recarga!
               timestamp: Date.now()
             }).catch(console.error);
@@ -2301,49 +2375,55 @@ function startListening() {
             break;
           }
 
-          // Verificar monto contra el total esperado (individual o del grupo completo)
-          const expectedBs = getExpectedPaymentBs(order);
-          if (expectedBs > 0) {
-            const minAcceptable = expectedBs * 0.99; // 1% menos permitido
-            if (parsed.amountBs < minAcceptable) {
-              console.log(`⚠️ [AccessPlay] Ref ${parsed.ref} coincide con #${orderId} pero monto insuficiente: Banco=Bs.${parsed.amountBs} vs Mínimo=Bs.${minAcceptable.toFixed(2)}`);
+          // Verificar monto contra el total esperado (nunca auto-aprobar si expectedBs <= 0)
+          const siblingData = groupEntries.filter(([k]) => k !== orderId).map(([, o]) => o);
+          const expectedBs = getExpectedPaymentBs(order, siblingData);
+          if (expectedBs <= 0) {
+            console.warn(`🚨 [Seguridad] Ref ${parsed.ref} coincide con #${orderId} pero expectedBs=${expectedBs} <= 0. Saltando auto-aprobación.`);
+            break;
+          }
+          const minAcceptable = expectedBs * 0.99; // 1% menos permitido
+          if (parsed.amountBs < minAcceptable) {
+            console.log(`⚠️ [AccessPlay] Ref ${parsed.ref} coincide con #${orderId} pero monto insuficiente: Banco=Bs.${parsed.amountBs} vs Mínimo=Bs.${minAcceptable.toFixed(2)}`);
 
-              const matchedMap = Object.fromEntries(pendingEntries.map(([id]) => [id, true]));
-              for (const [pId, pOrder] of pendingEntries) {
-                await accessPlayApp.database().ref('orders/' + pId).update({
-                  status: 'rejected',
-                  botProcessed: true,
-                  adminNote: `Rechazado auto: Pago insuficiente (Recibido Bs.${parsed.amountBs}, Esperado Bs.${expectedBs.toFixed(2)})`
-                });
-                if (pOrder.telegramMessageId) {
-                  const rejectMarkup = {
-                    inline_keyboard: [
-                      [{ text: '❌ RECHAZADO (Monto insuficiente)', callback_data: 'ignore' }],
-                      [{ text: '🔍 Abrir Panel Admin', url: accessPlayBotConfig.adminUrl }]
-                    ]
-                  };
-                  await accessPlayBotConfig.bot.editMessageReplyMarkup(rejectMarkup, { chat_id: accessPlayBotConfig.chatId, message_id: pOrder.telegramMessageId }).catch(console.error);
-                }
+            const matchedMap = Object.fromEntries(pendingEntries.map(([id]) => [id, true]));
+            for (const [pId, pOrder] of pendingEntries) {
+              await accessPlayApp.database().ref('orders/' + pId).update({
+                status: 'rejected',
+                botProcessed: true,
+                adminNote: `Rechazado auto: Pago insuficiente (Recibido Bs.${parsed.amountBs}, Esperado Bs.${expectedBs.toFixed(2)})`
+              });
+              if (pOrder.telegramMessageId) {
+                const rejectMarkup = {
+                  inline_keyboard: [
+                    [{ text: '❌ RECHAZADO (Monto insuficiente)', callback_data: 'ignore' }],
+                    [{ text: '🔍 Abrir Panel Admin', url: accessPlayBotConfig.adminUrl }]
+                  ]
+                };
+                await accessPlayBotConfig.bot.editMessageReplyMarkup(rejectMarkup, { chat_id: accessPlayBotConfig.chatId, message_id: pOrder.telegramMessageId }).catch(console.error);
               }
-
-              await bankVaultRef.push({
-                ref: parsed.ref,
-                amountBs: parsed.amountBs,
-                type: parsed.type,
-                name: parsed.name || null,
-                phone: parsed.phone || null,
-                matchedOrder: pendingEntries[0][0],
-                matchedGroup: order.groupPurchaseId || null,
-                matchedUserId: order.userId || null,
-                matchedOrders: matchedMap,
-                rejectedReason: 'Monto insuficiente',
-                used: true,
-                timestamp: Date.now()
-              }).catch(console.error);
-
-              matchedOrderIds = ['REJECTED'];
-              break;
             }
+
+            await bankVaultRef.push({
+              ref: parsed.ref,
+              amountBs: parsed.amountBs,
+              type: parsed.type,
+              name: parsed.name || null,
+              phone: parsed.phone || null,
+              matchedOrder: pendingEntries[0][0],
+              matchedGroup: isValidGroupPurchaseId(order.groupPurchaseId) ? order.groupPurchaseId : null,
+              matchedUserId: order.userId || null,
+              matchedScreenshot: order.screenshot || null,
+              matchedImageHash: order.imageHash || null,
+              matchedContact: order.customerContact || null,
+              matchedOrders: matchedMap,
+              rejectedReason: 'Monto insuficiente',
+              used: true,
+              timestamp: Date.now()
+            }).catch(console.error);
+
+            matchedOrderIds = ['REJECTED'];
+            break;
           }
 
           matchedFirstOrder = order;
@@ -2370,9 +2450,12 @@ function startListening() {
         name: parsed.name || null,
         phone: parsed.phone || null,
         matchedOrder: matchedOrderIds[0],
-        matchedGroup: matchedFirstOrder?.groupPurchaseId || null,
-        groupExpectedCount: parseInt(matchedFirstOrder?.groupPurchaseTotal, 10) || matchedOrderIds.length,
+        matchedGroup: isValidGroupPurchaseId(matchedFirstOrder?.groupPurchaseId) ? matchedFirstOrder.groupPurchaseId : null,
+        groupExpectedCount: Math.max(1, Math.min(10, parseInt(matchedFirstOrder?.groupPurchaseTotal, 10) || matchedOrderIds.length)),
         matchedUserId: matchedFirstOrder?.userId || null,
+        matchedScreenshot: matchedFirstOrder?.screenshot || null,
+        matchedImageHash: matchedFirstOrder?.imageHash || null,
+        matchedContact: matchedFirstOrder?.customerContact || null,
         matchedOrders: Object.fromEntries(matchedOrderIds.map(id => [id, true])),
         used: true,
         timestamp: Date.now()
@@ -2423,12 +2506,16 @@ function resolveRejectMessage(reasonCode) {
 }
 
 async function getGroupOrdersByGroupId(appInstance, groupId) {
+  if (!isValidGroupPurchaseId(groupId)) return [];
   const snap = await appInstance.database().ref('orders').orderByChild('createdAt').limitToLast(150).once('value');
   const allOrders = snap.val() || {};
-  return Object.entries(allOrders)
+  const candidates = Object.entries(allOrders)
     .map(([key, val]) => ({ ...(val || {}), id: (val && val.id) || key }))
     .filter(o => o.groupPurchaseId === groupId)
-    .sort((a, b) => (a.groupPurchaseIndex || 0) - (b.groupPurchaseIndex || 0));
+    .sort((a, b) => (parseInt(a.groupPurchaseIndex, 10) || 0) - (parseInt(b.groupPurchaseIndex, 10) || 0));
+  if (candidates.length === 0) return [];
+  const anchor = candidates[0];
+  return candidates.filter(o => o.id === anchor.id || isLegitimateGroupSibling(anchor, o));
 }
 
 async function rejectOrderFromTelegram(orderId, rejectMsg, storeName, botConfig, chatId, targetMessageId) {
@@ -3089,6 +3176,12 @@ Object.keys(bots).forEach(storeName => {
       const chatId = query.message.chat.id;
       const messageId = query.message.message_id;
 
+      // Verificar que el callback provenga exclusivamente del chat administrador configurado
+      if (String(chatId) !== String(botConfig.chatId)) {
+        console.warn(`🚨 [${storeName}] Callback bloqueado desde chat no autorizado: ${chatId}`);
+        return;
+      }
+
       // Botones informativos - ya se respondió arriba, solo salir
       if (data === 'ignore' || data === 'noop') return;
 
@@ -3316,7 +3409,7 @@ Object.keys(bots).forEach(storeName => {
           const groupOrders = await getGroupOrdersByGroupId(appInstance, groupId);
           const pendingOrders = groupOrders.filter(o => o.status === 'pending' || o.status === 'processing');
           if (pendingOrders.length === 0) {
-            await botConfig.bot.sendMessage(chatId, `⚠️ Todos los pedidos del grupo <code>${groupId}</code> ya fueron procesados.`, { parse_mode: 'HTML' }).catch(console.error);
+            await botConfig.bot.sendMessage(chatId, `⚠️ Todos los pedidos del grupo <code>${escapeTelegramHtml(groupId)}</code> ya fueron procesados.`, { parse_mode: 'HTML' }).catch(console.error);
             return;
           }
           let approvedCount = 0;
@@ -3326,7 +3419,7 @@ Object.keys(bots).forEach(storeName => {
           }
           await botConfig.bot.sendMessage(
             chatId,
-            `✅✅ <b>Compra Múltiple Procesada — Grupo #${groupId}</b>\n📦 Pedidos procesados: <b>${approvedCount} de ${groupOrders.length}</b>`,
+            `✅✅ <b>Compra Múltiple Procesada — Grupo #${escapeTelegramHtml(groupId)}</b>\n📦 Pedidos procesados: <b>${approvedCount} de ${groupOrders.length}</b>`,
             { parse_mode: 'HTML' }
           ).catch(console.error);
         } catch(e) {
@@ -3380,7 +3473,7 @@ Object.keys(bots).forEach(storeName => {
           }
           await botConfig.bot.sendMessage(
             chatId,
-            `❌❌ <b>Grupo #${groupId} Rechazado</b>\n📦 Pedidos rechazados: <b>${rejectedCount}</b>\n📝 Motivo: ${rejectMsg}`,
+            `❌❌ <b>Grupo #${escapeTelegramHtml(groupId)} Rechazado</b>\n📦 Pedidos rechazados: <b>${rejectedCount}</b>\n📝 Motivo: ${escapeTelegramHtml(rejectMsg)}`,
             { parse_mode: 'HTML' }
           ).catch(console.error);
         } catch(e) {
