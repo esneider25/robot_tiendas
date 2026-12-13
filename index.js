@@ -755,6 +755,47 @@ function isReferenceMatch(refA, refB) {
   return false;
 }
 
+function getExpectedPaymentBs(order) {
+  if (order && order.groupPurchaseId && (order.groupPurchaseTotal || 1) > 1) {
+    if (order.groupTotalBs !== undefined && order.groupTotalBs !== null && !isNaN(parseFloat(order.groupTotalBs))) {
+      return parseFloat(order.groupTotalBs);
+    }
+    return parseFloat(order.priceBs || 0) * (parseInt(order.groupPurchaseTotal, 10) || 1);
+  }
+  return parseFloat(order?.priceBs || 0);
+}
+
+function canReuseVaultEntryForGroup(vaultEntry, order) {
+  if (!vaultEntry) return false;
+  if (!vaultEntry.used) return true;
+  if (!order || !order.groupPurchaseId || vaultEntry.matchedGroup !== order.groupPurchaseId) return false;
+  if ((vaultEntry.matchedUserId || null) !== (order.userId || null)) return false;
+  const matchedOrders = vaultEntry.matchedOrders || {};
+  if (matchedOrders[order.id]) return false;
+  const maxAllowed = parseInt(vaultEntry.groupExpectedCount || order.groupPurchaseTotal || 1, 10);
+  if (Object.keys(matchedOrders).length >= maxAllowed) return false;
+  if (vaultEntry.timestamp && Math.abs(Date.now() - vaultEntry.timestamp) > 30 * 60 * 1000) return false;
+  return true;
+}
+
+function buildOrderPendingMarkup(order, storeConfig) {
+  const rows = [
+    [
+      { text: '✅ Aprobar', callback_data: `approve_${order.id}` },
+      { text: '❌ Rechazar', callback_data: `reject_${order.id}` }
+    ]
+  ];
+  const groupTotal = parseInt(order.groupPurchaseTotal, 10) || 1;
+  if (order.groupPurchaseId && groupTotal > 1) {
+    rows.push([
+      { text: `✅✅ Aprobar Grupo (${groupTotal})`, callback_data: `approvegrp_${order.groupPurchaseId}` },
+      { text: `❌❌ Rechazar Grupo`, callback_data: `rejectgrp_${order.groupPurchaseId}_${order.id}` }
+    ]);
+  }
+  rows.push([{ text: '🔍 Abrir Panel Admin', url: storeConfig.adminUrl }]);
+  return { inline_keyboard: rows };
+}
+
 const orderQueue = new PromiseQueue(1);
 
 async function processNewOrder(orderId, storeName, appInstance, eventType) {
@@ -839,7 +880,7 @@ async function processNewOrder(orderId, storeName, appInstance, eventType) {
 
         if (vaultData) {
           for (const [vaultKey, vaultEntry] of Object.entries(vaultData)) {
-            if (vaultEntry.used) continue; // Ya fue usada
+            if (!canReuseVaultEntryForGroup(vaultEntry, order)) continue;
 
             const vaultRefStr = String(vaultEntry.ref || '').trim();
             if (!vaultRefStr) continue;
@@ -847,9 +888,9 @@ async function processNewOrder(orderId, storeName, appInstance, eventType) {
             const refMatch = orderRefs.some(r => r === vaultRefStr);
             if (!refMatch) continue;
 
-            // Verificar monto: pagó al menos el 99% del precio (pagar de más siempre es OK)
-            if (order.priceBs) {
-              const expectedBs = parseFloat(order.priceBs);
+            // Verificar monto: pagó al menos el 99% del precio total (del grupo si es compra múltiple)
+            const expectedBs = getExpectedPaymentBs(order);
+            if (expectedBs > 0) {
               const minAcceptable = expectedBs * 0.99; // 1% menos permitido
               if (vaultEntry.amountBs < minAcceptable) {
                 console.log(`⚠️ [AccessPlay] Vault ref ${vaultRefStr} coincide con #${orderId} pero monto insuficiente: Banco=Bs.${vaultEntry.amountBs} vs Mínimo=Bs.${minAcceptable.toFixed(2)}`);
@@ -860,8 +901,19 @@ async function processNewOrder(orderId, storeName, appInstance, eventType) {
             // ¡Match! Pago adelantado encontrado
             console.log(`🏦✅ [AccessPlay] Pago adelantado encontrado en vault para pedido #${orderId} (Ref: ${vaultRefStr})`);
 
-            // Marcar como usada en vault
-            await vaultRef.child(vaultKey).update({ used: true, matchedOrder: orderId });
+            // Marcar como usada en vault (y registrar grupo si es compra múltiple)
+            if (!vaultEntry.used) {
+              await vaultRef.child(vaultKey).update({
+                used: true,
+                matchedOrder: orderId,
+                matchedGroup: order.groupPurchaseId || null,
+                groupExpectedCount: parseInt(order.groupPurchaseTotal, 10) || 1,
+                matchedUserId: order.userId || null,
+                matchedOrders: { [orderId]: true }
+              });
+            } else {
+              await vaultRef.child(`${vaultKey}/matchedOrders/${orderId}`).set(true);
+            }
 
             // Marcar botProcessed para que el flujo normal no lo procese también
             await dbRef.update({ botProcessed: true });
@@ -968,6 +1020,7 @@ async function executeProcess(order, storeName, dbRef, preFetchedBuffer = null) 
   }
   
   let duplicateOrders = [];
+  let siblingOrders = [];
   let exifrWarning = '';
 
   if (imageBuffer) {
@@ -1007,50 +1060,81 @@ async function executeProcess(order, storeName, dbRef, preFetchedBuffer = null) 
     // ── Revisar bank_vault usando los números del OCR ──
     if (global.isAutomationEnabled && storeName === 'AccessPlay' && order.status === 'pending' && order.paymentMethodId !== 'wallet') {
       try {
-        const vaultSnap = await storeApps[storeName].database().ref('bank_vault').orderByChild('used').equalTo(false).once('value');
-        const vaultEntries = vaultSnap.val();
-        if (vaultEntries) {
-          for (const [vaultKey, vaultEntry] of Object.entries(vaultEntries)) {
-            const vaultRefStr = String(vaultEntry.ref).trim();
-            const matchFound = finalOcrNumbers.some(ocrRef => isReferenceMatch(vaultRefStr, ocrRef));
-            if (matchFound) {
-              // Match encontrado en el baúl
-              console.log(`🏦✅ [AccessPlay] Pago adelantado encontrado en vault (tras OCR) para pedido #${order.id} (Ref: ${vaultRefStr})`);
-              
-              const expectedBs = parseFloat(order.priceBs);
-              const minAcceptable = expectedBs * 0.99; // Tolerancia 1%
+        const vaultBaseRef = storeApps[storeName].database().ref('bank_vault');
+        const unusedSnap = await vaultBaseRef.orderByChild('used').equalTo(false).once('value');
+        let vaultEntries = unusedSnap.val() || {};
 
-              // Marcar como usada en vault
-              await storeApps[storeName].database().ref('bank_vault').child(vaultKey).update({ used: true, matchedOrder: order.id });
-              await dbRef.update({ botProcessed: true });
+        let matchedVault = null;
+        for (const [vaultKey, vaultEntry] of Object.entries(vaultEntries)) {
+          const vaultRefStr = String(vaultEntry.ref || '').trim();
+          if (finalOcrNumbers.some(ocrRef => isReferenceMatch(vaultRefStr, ocrRef))) {
+            matchedVault = { vaultKey, vaultEntry, vaultRefStr };
+            break;
+          }
+        }
 
-              const bankInfo = {
-                ref: vaultEntry.ref,
-                amountBs: vaultEntry.amountBs,
-                type: vaultEntry.type || 'desconocido',
-                name: vaultEntry.name || null,
-                phone: vaultEntry.phone || null
-              };
-
-              if (vaultEntry.amountBs < minAcceptable) {
-                // Pago insuficiente -> Rechazar
-                console.log(`⚠️ [AccessPlay] Monto insuficiente: Banco=Bs.${vaultEntry.amountBs} vs Mínimo=Bs.${minAcceptable.toFixed(2)}. Auto-rechazando.`);
-                order.status = 'rejected';
-                order.rejectReason = 'Monto insuficiente';
-                await dbRef.update({ 
-                  status: 'rejected', 
-                  rejectReason: 'Monto insuficiente',
-                  adminNote: `Rechazado auto: Pago insuficiente (Recibido Bs.${vaultEntry.amountBs}, Esperado Bs.${expectedBs})` 
-                });
-                
-                break; // Romper el loop, pero NO hacer return para que mande el capture abajo
-              } else {
-                // Monto correcto -> Aprobar
-                order.status = 'completed';
-                await autoApproveOrder(order.id, 'AccessPlay', bankInfo);
-                break; // Romper el loop, pero NO hacer return para que mande el capture abajo
-              }
+        // Si es parte de una compra múltiple (groupPurchaseId), revisar si un hermano ya usó la entrada del baúl
+        if (!matchedVault && order.groupPurchaseId) {
+          const allVaultSnap = await vaultBaseRef.once('value');
+          const allVaultEntries = allVaultSnap.val() || {};
+          for (const [vaultKey, vaultEntry] of Object.entries(allVaultEntries)) {
+            if (!canReuseVaultEntryForGroup(vaultEntry, order)) continue;
+            const vaultRefStr = String(vaultEntry.ref || '').trim();
+            if (finalOcrNumbers.some(ocrRef => isReferenceMatch(vaultRefStr, ocrRef))) {
+              matchedVault = { vaultKey, vaultEntry, vaultRefStr };
+              break;
             }
+          }
+        }
+
+        if (matchedVault) {
+          const { vaultKey, vaultEntry, vaultRefStr } = matchedVault;
+          console.log(`🏦✅ [AccessPlay] Pago encontrado en vault (tras OCR) para pedido #${order.id} (Ref: ${vaultRefStr})`);
+
+          const expectedBs = getExpectedPaymentBs(order);
+          const minAcceptable = expectedBs * 0.99; // Tolerancia 1%
+
+          const bankInfo = {
+            ref: vaultEntry.ref,
+            amountBs: vaultEntry.amountBs,
+            type: vaultEntry.type || 'desconocido',
+            name: vaultEntry.name || null,
+            phone: vaultEntry.phone || null
+          };
+
+          const isInsufficient = !!vaultEntry.rejectedReason || (expectedBs > 0 && vaultEntry.amountBs < minAcceptable);
+
+          // Marcar como usada (o vincular este hermano al grupo ya verificado)
+          if (!vaultEntry.used) {
+            await vaultBaseRef.child(vaultKey).update({
+              used: true,
+              matchedOrder: order.id,
+              matchedGroup: order.groupPurchaseId || null,
+              groupExpectedCount: parseInt(order.groupPurchaseTotal, 10) || 1,
+              matchedUserId: order.userId || null,
+              matchedOrders: { [order.id]: true },
+              rejectedReason: isInsufficient ? 'Monto insuficiente' : null
+            });
+          } else {
+            await vaultBaseRef.child(`${vaultKey}/matchedOrders/${order.id}`).set(true);
+          }
+          await dbRef.update({ botProcessed: true });
+
+          if (isInsufficient) {
+            // Pago insuficiente -> Rechazar
+            console.log(`⚠️ [AccessPlay] Monto insuficiente: Banco=Bs.${vaultEntry.amountBs} vs Mínimo=Bs.${minAcceptable.toFixed(2)}. Auto-rechazando.`);
+            order.status = 'rejected';
+            order.rejectReason = 'Monto insuficiente';
+            await dbRef.update({
+              status: 'rejected',
+              rejectReason: 'Monto insuficiente',
+              adminNote: `Rechazado auto: Pago insuficiente (Recibido Bs.${vaultEntry.amountBs}, Esperado Bs.${expectedBs.toFixed(2)})`
+            });
+          } else {
+            // Monto correcto -> Aprobar
+            await autoApproveOrder(order.id, 'AccessPlay', bankInfo);
+            const refreshedAfterVault = await dbRef.once('value');
+            if (refreshedAfterVault.val()) order = refreshedAfterVault.val();
           }
         }
       } catch (e) {
@@ -1064,6 +1148,11 @@ async function executeProcess(order, storeName, dbRef, preFetchedBuffer = null) 
       const allOrders = snap.val() || {};
       for (const [key, oldOrder] of Object.entries(allOrders)) {
         if (key === order.id) continue;
+        // Misma compra múltiple (función 1-5 o recarga masiva): NO es fraude
+        if (order.groupPurchaseId && oldOrder.groupPurchaseId === order.groupPurchaseId) {
+          siblingOrders.push(key);
+          continue;
+        }
         if (oldOrder.ocrNumbers && Array.isArray(oldOrder.ocrNumbers)) {
            const hasDuplicate = finalOcrNumbers.some(num => oldOrder.ocrNumbers.includes(num));
            if (hasDuplicate) {
@@ -1167,7 +1256,7 @@ async function executeProcess(order, storeName, dbRef, preFetchedBuffer = null) 
     }
   }
 
-  await sendTelegramNotification(order, storeName, finalOcrNumbers, imageBuffer, duplicateOrders, exifrWarning, dbRef);
+  await sendTelegramNotification(order, storeName, finalOcrNumbers, imageBuffer, duplicateOrders, exifrWarning, dbRef, siblingOrders);
 
   if (order.status === 'processing' && order.paymentMethodId === 'wallet') {
       console.log(`[${storeName}] Pedido #${order.id} de monedero quedó PROCESANDO. Iniciando Polling automático.`);
@@ -1188,7 +1277,7 @@ async function executeProcess(order, storeName, dbRef, preFetchedBuffer = null) 
 // 6. ENVIAR A TELEGRAM
 // ========================================
 
-async function sendTelegramNotification(order, storeName, ocrResult, imageBuffer, duplicateOrders = [], exifrWarning = '', dbRef = null) {
+async function sendTelegramNotification(order, storeName, ocrResult, imageBuffer, duplicateOrders = [], exifrWarning = '', dbRef = null, siblingOrders = []) {
   const storeConfig = bots[storeName];
   if (!storeConfig || !storeConfig.bot || !storeConfig.chatId) {
     console.error(`❌ Faltan datos de Telegram para ${storeName}`);
@@ -1202,8 +1291,13 @@ async function sendTelegramNotification(order, storeName, ocrResult, imageBuffer
   };
 
   // Armar el mensaje
+  const groupTotal = parseInt(order.groupPurchaseTotal, 10) || 1;
+  const isGroupPurchase = !!(order.groupPurchaseId && groupTotal > 1);
 
   let msg = `${storeConfig.emoji} <b>NUEVO PEDIDO [${storeName.toUpperCase()}] — #${order.id}</b>\n`;
+  if (isGroupPurchase) {
+    msg += `📦 <b>COMPRA MÚLTIPLE (${order.groupPurchaseIndex || 1} de ${groupTotal})</b> · Grupo: <code>${order.groupPurchaseId}</code>\n`;
+  }
   msg += `👤 <b>Jugador/Cliente:</b> ${escapeHtml(order.playerName || order.customerContact || 'ㅤ')}\n`;
   msg += `🆔 <b>ID / Correo:</b> <code>${escapeHtml(order.gameId || order.accountEmail || 'N/A')}</code>\n`;
   msg += `🔥 <b>Producto:</b> ${escapeHtml(order.productName)} (${escapeHtml(order.packageLabel)})\n`;
@@ -1211,7 +1305,14 @@ async function sendTelegramNotification(order, storeName, ocrResult, imageBuffer
   if (order.priceBs) {
     montoText += ` | Bs. ${parseFloat(order.priceBs).toFixed(2)}`;
   }
-  msg += `💰 <b>Monto:</b> ${montoText}\n`;
+  msg += `💰 <b>${isGroupPurchase ? 'Monto este pedido' : 'Monto'}:</b> ${montoText}\n`;
+  if (isGroupPurchase) {
+    const gTotalUsd = (order.groupTotalUsd !== undefined && order.groupTotalUsd !== null)
+      ? parseFloat(order.groupTotalUsd)
+      : (order.priceUsd || 0) * groupTotal;
+    const gTotalBs = getExpectedPaymentBs(order);
+    msg += `💳 <b>TOTAL COMPROBANTE (${groupTotal}x):</b> <b>$${gTotalUsd.toFixed(2)} USD${gTotalBs ? ` | Bs. ${gTotalBs.toFixed(2)}` : ''}</b>\n`;
+  }
   
   if (order.discountCode) {
     msg += `🎁 <b>Descuento:</b> ${order.discountCode}\n`;
@@ -1223,6 +1324,10 @@ async function sendTelegramNotification(order, storeName, ocrResult, imageBuffer
     refText = ocrResult.join(', ') + (isManual ? ' ✍️ (Manual)' : '');
   }
   msg += `🔢 <b>Referencia Leída (OCR):</b> <code>${refText}</code>\n`;
+
+  if (isGroupPurchase && siblingOrders.length > 0) {
+    msg += `🔗 <b>Comprobante compartido con:</b> <code>${siblingOrders.join(', ')}</code> <i>(compra múltiple válida)</i>\n`;
+  }
   
   if (duplicateOrders.length > 0) {
     msg += `🚨 <b>¡ALERTA DE FRAUDE!</b> Esta referencia ya fue usada en: <b>${duplicateOrders.join(', ')}</b>\n`;
@@ -1265,13 +1370,7 @@ async function sendTelegramNotification(order, storeName, ocrResult, imageBuffer
         ];
       }
     } else {
-      inline_keyboard = [
-         [
-           { text: '✅ Aprobar', callback_data: `approve_${order.id}` },
-           { text: '❌ Rechazar', callback_data: `reject_${order.id}` }
-         ],
-         [{ text: '🔍 Abrir Panel Admin', url: storeConfig.adminUrl }]
-      ];
+      inline_keyboard = buildOrderPendingMarkup(order, storeConfig).inline_keyboard;
     }
   }
 
@@ -2156,8 +2255,9 @@ function startListening() {
       }
     } catch(e) { console.error('Error verificando vault duplicados:', e); }
 
-    // ── Buscar pedido que coincida ──
-    let matchedOrderId = null;
+    // ── Buscar pedido(s) que coincida(n) ──
+    let matchedOrderIds = [];
+    let matchedFirstOrder = null;
     if (global.isAutomationEnabled) {
       try {
         // En lugar de buscar solo 'pending', buscamos los últimos 150 pedidos.
@@ -2177,10 +2277,14 @@ function startListening() {
           const refMatches = orderRefs.some(r => isReferenceMatch(r, parsed.ref));
           if (!refMatches) continue;
 
+          const groupEntries = order.groupPurchaseId
+            ? Object.entries(recentOrders).filter(([, o]) => o && o.groupPurchaseId === order.groupPurchaseId && o.status !== 'rejected')
+            : [[orderId, order]];
+          const pendingEntries = groupEntries.filter(([, o]) => o.status === 'pending');
+
           // ¡Match encontrado!
-          if (order.status !== 'pending') {
+          if (pendingEntries.length === 0) {
             console.log(`⚠️ [AccessPlay] Ref ${parsed.ref} coincide con #${orderId} pero ya estaba '${order.status}'. Guardando en vault como USADA.`);
-            
             await bankVaultRef.push({
               ref: parsed.ref,
               amountBs: parsed.amountBs,
@@ -2188,58 +2292,62 @@ function startListening() {
               name: parsed.name || null,
               phone: parsed.phone || null,
               matchedOrder: orderId,
+              matchedGroup: order.groupPurchaseId || null,
               used: true, // ¡Clave para evitar doble recarga!
               timestamp: Date.now()
             }).catch(console.error);
 
-            matchedOrderId = 'ALREADY_PROCESSED';
+            matchedOrderIds = ['ALREADY_PROCESSED'];
             break;
           }
 
-          // Si es pending, verificar monto: pagó al menos el 99% del precio (pagar de más siempre es OK)
-          if (order.priceBs) {
-            const expectedBs = parseFloat(order.priceBs);
+          // Verificar monto contra el total esperado (individual o del grupo completo)
+          const expectedBs = getExpectedPaymentBs(order);
+          if (expectedBs > 0) {
             const minAcceptable = expectedBs * 0.99; // 1% menos permitido
             if (parsed.amountBs < minAcceptable) {
               console.log(`⚠️ [AccessPlay] Ref ${parsed.ref} coincide con #${orderId} pero monto insuficiente: Banco=Bs.${parsed.amountBs} vs Mínimo=Bs.${minAcceptable.toFixed(2)}`);
-              
-              // AUTO-RECHAZAR el pedido pendiente
-              const orderDbRef = accessPlayApp.database().ref('orders/' + orderId);
-              await orderDbRef.update({ 
-                status: 'rejected', 
-                botProcessed: true,
-                adminNote: `Rechazado auto: Pago insuficiente (Recibido Bs.${parsed.amountBs}, Esperado Bs.${expectedBs})` 
-              });
 
-              // Guardar en vault como "usada"
+              const matchedMap = Object.fromEntries(pendingEntries.map(([id]) => [id, true]));
+              for (const [pId, pOrder] of pendingEntries) {
+                await accessPlayApp.database().ref('orders/' + pId).update({
+                  status: 'rejected',
+                  botProcessed: true,
+                  adminNote: `Rechazado auto: Pago insuficiente (Recibido Bs.${parsed.amountBs}, Esperado Bs.${expectedBs.toFixed(2)})`
+                });
+                if (pOrder.telegramMessageId) {
+                  const rejectMarkup = {
+                    inline_keyboard: [
+                      [{ text: '❌ RECHAZADO (Monto insuficiente)', callback_data: 'ignore' }],
+                      [{ text: '🔍 Abrir Panel Admin', url: accessPlayBotConfig.adminUrl }]
+                    ]
+                  };
+                  await accessPlayBotConfig.bot.editMessageReplyMarkup(rejectMarkup, { chat_id: accessPlayBotConfig.chatId, message_id: pOrder.telegramMessageId }).catch(console.error);
+                }
+              }
+
               await bankVaultRef.push({
                 ref: parsed.ref,
                 amountBs: parsed.amountBs,
                 type: parsed.type,
                 name: parsed.name || null,
                 phone: parsed.phone || null,
-                matchedOrder: orderId,
+                matchedOrder: pendingEntries[0][0],
+                matchedGroup: order.groupPurchaseId || null,
+                matchedUserId: order.userId || null,
+                matchedOrders: matchedMap,
+                rejectedReason: 'Monto insuficiente',
                 used: true,
                 timestamp: Date.now()
               }).catch(console.error);
 
-              // Actualizar el botón de la tarjeta en Telegram a RECHAZADO
-              if (order.telegramMessageId) {
-                const rejectMarkup = {
-                  inline_keyboard: [
-                    [{ text: '❌ RECHAZADO (Monto insuficiente)', callback_data: 'ignore' }],
-                    [{ text: '🔍 Abrir Panel Admin', url: accessPlayBotConfig.adminUrl }]
-                  ]
-                };
-                await accessPlayBotConfig.bot.editMessageReplyMarkup(rejectMarkup, { chat_id: accessPlayBotConfig.chatId, message_id: order.telegramMessageId }).catch(console.error);
-              }
-              
-              matchedOrderId = 'REJECTED'; // Para que no intente auto-aprobar más abajo ni guardarlo silencioso sin usar
+              matchedOrderIds = ['REJECTED'];
               break;
             }
           }
 
-          matchedOrderId = orderId;
+          matchedFirstOrder = order;
+          matchedOrderIds = pendingEntries.map(([id]) => id);
           break;
         }
       } catch(e) {
@@ -2248,10 +2356,11 @@ function startListening() {
     }
 
     // ── Si encontramos match: AUTO-APROBAR ──
-    if (matchedOrderId === 'REJECTED') return;
+    if (matchedOrderIds[0] === 'REJECTED') return;
+    if (matchedOrderIds[0] === 'ALREADY_PROCESSED') return;
 
-    if (matchedOrderId) {
-      console.log(`✅ [AccessPlay] Match encontrado: Ref ${parsed.ref} → Pedido #${matchedOrderId}`);
+    if (matchedOrderIds.length > 0) {
+      console.log(`✅ [AccessPlay] Match encontrado: Ref ${parsed.ref} → Pedido(s) ${matchedOrderIds.map(id => '#' + id).join(', ')}`);
 
       // Guardar en vault como "usada"
       await bankVaultRef.push({
@@ -2260,16 +2369,22 @@ function startListening() {
         type: parsed.type,
         name: parsed.name || null,
         phone: parsed.phone || null,
-        matchedOrder: matchedOrderId,
+        matchedOrder: matchedOrderIds[0],
+        matchedGroup: matchedFirstOrder?.groupPurchaseId || null,
+        groupExpectedCount: parseInt(matchedFirstOrder?.groupPurchaseTotal, 10) || matchedOrderIds.length,
+        matchedUserId: matchedFirstOrder?.userId || null,
+        matchedOrders: Object.fromEntries(matchedOrderIds.map(id => [id, true])),
         used: true,
         timestamp: Date.now()
       }).catch(console.error);
 
-      // Auto-aprobar
-      try {
-        await autoApproveOrder(matchedOrderId, 'AccessPlay', parsed);
-      } catch(e) {
-        console.error(`❌ [AccessPlay] Error en autoApproveOrder para #${matchedOrderId}:`, e);
+      // Auto-aprobar cada pedido pendiente encontrado
+      for (const mId of matchedOrderIds) {
+        try {
+          await autoApproveOrder(mId, 'AccessPlay', parsed);
+        } catch(e) {
+          console.error(`❌ [AccessPlay] Error en autoApproveOrder para #${mId}:`, e);
+        }
       }
       return;
     }
@@ -2297,6 +2412,259 @@ function startListening() {
 // ========================================
 const storeApps = { CandyStore: candyStoreApp, RecargaShark: recargaSharkApp, AccessPlay: accessPlayApp };
 const telegramLocks = new Set(); // Candado anti doble-clic en Telegram
+
+function resolveRejectMessage(reasonCode) {
+  if (reasonCode === 'monto') return '💰 Monto Incompleto';
+  if (reasonCode === 'duplicado') return '⚠️ Pago duplicado';
+  if (reasonCode === 'captura') return '🖼️ Error captura no cargó, enviar el pago nuevamente';
+  if (reasonCode === 'noref') return '🔍 Referencia de pago no encontrada';
+  if (reasonCode === 'general') return '🚫 Pedido rechazado';
+  return 'Pedido rechazado';
+}
+
+async function getGroupOrdersByGroupId(appInstance, groupId) {
+  const snap = await appInstance.database().ref('orders').orderByChild('createdAt').limitToLast(150).once('value');
+  const allOrders = snap.val() || {};
+  return Object.entries(allOrders)
+    .map(([key, val]) => ({ ...(val || {}), id: (val && val.id) || key }))
+    .filter(o => o.groupPurchaseId === groupId)
+    .sort((a, b) => (a.groupPurchaseIndex || 0) - (b.groupPurchaseIndex || 0));
+}
+
+async function rejectOrderFromTelegram(orderId, rejectMsg, storeName, botConfig, chatId, targetMessageId) {
+  const appInstance = storeApps[storeName];
+  if (!appInstance) return 'error';
+  if (telegramLocks.has(orderId)) return 'locked';
+  telegramLocks.add(orderId);
+
+  try {
+    const dbRef = appInstance.database().ref('orders/' + orderId);
+    const snap = await dbRef.once('value');
+    const orderData = snap.val();
+
+    if (!orderData || orderData.status !== 'pending') {
+      return 'already_processed';
+    }
+
+    const statusHistory = orderData.statusHistory || [];
+    statusHistory.push({ status: 'rejected', timestamp: new Date().toISOString(), note: rejectMsg });
+
+    await dbRef.update({
+      status: 'rejected', adminNote: rejectMsg, rejectReason: rejectMsg,
+      updatedAt: new Date().toISOString(), statusHistory
+    });
+
+    // Reembolso si pagó con monedero
+    if (orderData.paymentMethodId === 'wallet' && orderData.userId && orderData.productType !== 'wallet-recharge') {
+      try {
+        const walletRef = appInstance.database().ref('users/' + orderData.userId + '/wallet');
+        const walletSnap = await walletRef.once('value');
+        const amountToRefund = parseFloat(orderData.priceUsd || 0);
+        await walletRef.set((parseFloat(walletSnap.val() || 0)) + amountToRefund);
+        await appInstance.database().ref('users/' + orderData.userId + '/transactions').push({
+          id: Date.now().toString(), type: 'deposit', amount: amountToRefund,
+          description: `Pago reembolsado por pedido rechazado (#${orderData.id})`, date: Date.now()
+        });
+        console.log(`💸 Reembolso de $${amountToRefund} aplicado a ${orderData.userId}`);
+      } catch(e) { console.error('Error reembolsando monedero:', e); }
+    }
+
+    try {
+      if (orderData.userId) {
+        const isWallet = orderData.productType === 'wallet-recharge';
+        await notifyAndPushUser(appInstance, orderData.userId, {
+          title: isWallet ? 'Recarga Rechazada ❌' : 'Pedido Rechazado ❌',
+          body: isWallet
+            ? `Tu solicitud de recarga de monedero por $${parseFloat(orderData.priceUsd||0).toFixed(2)} ha sido rechazada. Nota: ${rejectMsg}`
+            : `Tu pedido de ${orderData.productName} ha sido rechazado. Nota: ${rejectMsg}`,
+          type: isWallet ? 'wallet' : 'order',
+          url: `/index.html?view=tracking&order=${orderData.id}`,
+          tag: 'order-' + orderData.id
+        });
+        console.log(`🔔 Notificación de rechazo enviada al usuario ${orderData.userId}`);
+      }
+    } catch(e) { console.error('Error enviando notificación de rechazo:', e); }
+
+    if (targetMessageId) {
+      const newMarkup = {
+        inline_keyboard: [
+          [{ text: `❌ ${rejectMsg.toUpperCase()}`, callback_data: 'noop' }],
+          [{ text: '🔍 Abrir Panel Admin', url: botConfig.adminUrl }]
+        ]
+      };
+      try { await botConfig.bot.editMessageReplyMarkup(newMarkup, { chat_id: chatId, message_id: targetMessageId }); } catch(e) {
+        console.error(`[${storeName}] Error editando markup en rejectreason:`, e.message);
+      }
+    }
+    console.log(`❌ [${storeName}] Pedido #${orderId} RECHAZADO: ${rejectMsg}`);
+    return 'rejected';
+  } catch(e) {
+    console.error(`[${storeName}] Error rechazando #${orderId}:`, e.message);
+    return 'error';
+  } finally {
+    telegramLocks.delete(orderId);
+  }
+}
+
+async function approveOrderFromTelegram(orderId, storeName, botConfig, chatId, targetMessageId) {
+  const appInstance = storeApps[storeName];
+  if (!appInstance) return 'error';
+  if (telegramLocks.has(orderId)) return 'locked';
+  telegramLocks.add(orderId);
+  console.log(`[${storeName}] 🔒 Lock activado para:`, orderId);
+
+  try {
+    console.log(`[${storeName}] 📡 Consultando Firebase para el pedido:`, orderId);
+    const dbRef = appInstance.database().ref('orders/' + orderId);
+    const snap = await dbRef.once('value');
+    const orderData = snap.val();
+
+    if (!orderData || (orderData.status !== 'pending' && orderData.status !== 'processing')) {
+      console.log(`[${storeName}] ⚠️ Pedido no existe o ya finalizado: #${orderId} (status: ${orderData?.status})`);
+      if (targetMessageId) {
+        try {
+          await botConfig.bot.editMessageReplyMarkup(
+            { inline_keyboard: [[{ text: '⚠️ Pedido ya procesado o no existe', callback_data: 'noop' }], [{ text: '🔍 Abrir Panel Admin', url: botConfig.adminUrl }]] },
+            { chat_id: chatId, message_id: targetMessageId }
+          );
+        } catch(e) {}
+      }
+      return 'already_processed';
+    }
+
+    console.log(`[${storeName}] ✅ Procesando aprobación para:`, orderId);
+    let newStatus = 'completed';
+    let buttonText = '✅ PEDIDO APROBADO';
+    let adminNote = 'Recarga exitosa';
+
+    // Mostrar botón de cargando mientras procesa la API (solo si tiene apiProvider)
+    const hasApi = orderData.apiProvider !== undefined && orderData.apiProvider !== null && orderData.apiProvider !== '' && orderData.apiProductId !== undefined && orderData.apiProductId !== null && orderData.apiProductId !== '';
+    if (hasApi) {
+      if (targetMessageId) {
+        try {
+          await botConfig.bot.editMessageReplyMarkup(
+            { inline_keyboard: [[{ text: '⏳ Procesando recarga...', callback_data: 'noop' }], [{ text: '🔍 Abrir Panel Admin', url: botConfig.adminUrl }]] },
+            { chat_id: chatId, message_id: targetMessageId }
+          );
+        } catch(e) {}
+      }
+
+      console.log(`[${storeName}] 🤖 Pedido tiene API configurada, intentando procesar...`);
+      try {
+        const apiRes = await processApiTopupFromTelegram(orderData, appInstance);
+        console.log(`[${storeName}] 🤖 Respuesta API:`, apiRes);
+        if (apiRes.status === 'no-api') {
+          // Admin aprobó manualmente un producto sin API válida → completar directamente
+          newStatus = 'completed';
+          buttonText = '✅ PEDIDO APROBADO';
+          adminNote = 'Recarga exitosa';
+        } else {
+          newStatus = apiRes.status;
+          buttonText = apiRes.msg;
+          adminNote = apiRes.dbNote || adminNote;
+          if (apiRes.apiOrderId) orderData.apiOrderId = apiRes.apiOrderId;
+        }
+      } catch(e) { console.error(`[${storeName}] Error en API desde bot:`, e); }
+    }
+
+    const statusHistory = orderData.statusHistory || [];
+    statusHistory.push({ status: newStatus, timestamp: new Date().toISOString(), note: adminNote });
+
+    console.log(`[${storeName}] 💾 Actualizando BD a status:`, newStatus);
+    const tgOrderUpdate = {
+      status: newStatus, adminNote, updatedAt: new Date().toISOString(), statusHistory
+    };
+    if (orderData.apiOrderId) tgOrderUpdate.apiOrderId = orderData.apiOrderId;
+    await dbRef.update(tgOrderUpdate);
+
+    if (targetMessageId) {
+      const finalMarkup = {
+        inline_keyboard: [
+          [{ text: buttonText, callback_data: 'noop' }],
+          [{ text: '🔍 Abrir Panel Admin', url: botConfig.adminUrl }]
+        ]
+      };
+      try {
+        await botConfig.bot.editMessageReplyMarkup(finalMarkup, { chat_id: chatId, message_id: targetMessageId });
+      } catch(e) { console.error(`[${storeName}] Error actualizando markup final:`, e.message); }
+    }
+    console.log(`✅ [${storeName}] Pedido #${orderId} aprobado: ${buttonText}`);
+
+    if (newStatus === 'completed') {
+      await applyVipRewards(orderData, appInstance, storeName);
+      await applyWalletAndReferralRewards(orderData, appInstance, storeName);
+
+      try {
+        if (orderData.userId) {
+          await notifyAndPushUser(appInstance, orderData.userId, {
+            title: orderData.productType === 'wallet-recharge' ? 'Recarga Exitosa 💵' : 'Pedido Completado ✅',
+            body: orderData.productType === 'wallet-recharge' ? `Tu recarga de monedero por $${parseFloat(orderData.priceUsd||0).toFixed(2)} ha sido procesada con éxito.` : `Tu pedido de ${orderData.productName} ha sido procesado con éxito.${adminNote ? ` Nota: ${adminNote}` : ''}`,
+            type: orderData.productType === 'wallet-recharge' ? 'wallet' : 'order',
+            url: `/index.html?view=tracking&order=${orderId}`,
+            tag: 'order-' + orderId
+          });
+          console.log(`🔔 Notificación de aprobación enviada al usuario ${orderData.userId}`);
+        }
+      } catch(e) { console.error('Error enviando notificación de aprobación:', e); }
+    }
+
+    if (adminNote && (adminNote.includes('Código entregado') || adminNote.includes('Códigos entregados'))) {
+      const codeMsg = `🤖 <b>ENTREGA DE CÓDIGO — #${orderId}</b>\n\n${adminNote}`;
+      await botConfig.bot.sendMessage(chatId, codeMsg, { parse_mode: 'HTML' }).catch(console.error);
+    }
+
+    if (newStatus === 'rejected') {
+      try {
+        if (orderData.userId) {
+          await notifyAndPushUser(appInstance, orderData.userId, {
+            title: 'Pedido Rechazado ❌',
+            body: `Tu pedido de ${orderData.productName || 'producto'} ha sido rechazado. Nota: ${adminNote || 'Rechazado por API'}`,
+            type: 'order',
+            url: `/index.html?view=tracking&order=${orderId}`,
+            tag: 'order-' + orderId
+          });
+          console.log(`🔔 Notificación de RECHAZO (API) enviada al usuario ${orderData.userId}`);
+        }
+      } catch (e) {
+        console.error('Error enviando notificación de rechazo (API):', e);
+      }
+    }
+
+    if (newStatus === 'processing') {
+      try {
+        if (orderData.userId) {
+          await notifyAndPushUser(appInstance, orderData.userId, {
+            title: 'Pedido en Proceso ⚙️',
+            body: `Tu pedido de ${orderData.productName || 'producto'} ahora está: PROCESANDO ⚙️.`,
+            type: 'order',
+            url: `/index.html?view=tracking&order=${orderId}`,
+            tag: 'order-' + orderId
+          });
+          console.log(`🔔 Notificación de PROCESANDO enviada al usuario ${orderData.userId}`);
+        }
+      } catch (e) {
+        console.error('Error enviando notificación de proceso:', e);
+      }
+
+      pollApiStatus(orderId, orderData, appInstance, storeName, chatId, targetMessageId);
+    }
+    return newStatus;
+  } catch (e) {
+    console.error(`[${storeName}] Error aprobando #${orderId}:`, e.message);
+    if (targetMessageId) {
+      try {
+        await botConfig.bot.editMessageReplyMarkup(
+          { inline_keyboard: [[{ text: '❌ Error interno — intenta de nuevo', callback_data: 'noop' }], [{ text: '🔍 Abrir Panel Admin', url: botConfig.adminUrl }]] },
+          { chat_id: chatId, message_id: targetMessageId }
+        );
+      } catch(err) {}
+    }
+    return 'error';
+  } finally {
+    telegramLocks.delete(orderId);
+    console.log(`[${storeName}] 🔓 Lock liberado para:`, orderId);
+  }
+}
 
 Object.keys(bots).forEach(storeName => {
   const botConfig = bots[storeName];
@@ -2725,7 +3093,18 @@ Object.keys(bots).forEach(storeName => {
       if (data === 'ignore' || data === 'noop') return;
 
       // Datos desconocidos - ignorar silenciosamente
-      if (!data.startsWith('approve_') && !data.startsWith('reject_') && !data.startsWith('rejectreason_') && !data.startsWith('cancelreject_') && !data.startsWith('ai_') && !data.startsWith('ri_')) {
+      if (
+        !data.startsWith('approve_') &&
+        !data.startsWith('reject_') &&
+        !data.startsWith('rejectreason_') &&
+        !data.startsWith('cancelreject_') &&
+        !data.startsWith('approvegrp_') &&
+        !data.startsWith('rejectgrp_') &&
+        !data.startsWith('rjgrp_') &&
+        !data.startsWith('cancelrjgrp_') &&
+        !data.startsWith('ai_') &&
+        !data.startsWith('ri_')
+      ) {
         console.log(`[${storeName}] ⚠️ Callback data ignorado:`, data);
         return;
       }
@@ -2898,31 +3277,126 @@ Object.keys(bots).forEach(storeName => {
         return;
       }
 
-      // ── CANCELAR RECHAZO ──
-      if (data.startsWith('cancelreject_')) {
-        const orderId = data.replace('cancelreject_', '');
-        const newMarkup = {
-          inline_keyboard: [
-            [
-              { text: '✅ Aprobar', callback_data: `approve_${orderId}` },
-              { text: '❌ Rechazar', callback_data: `reject_${orderId}` }
-            ],
-            [{ text: '🔍 Abrir Panel Admin', url: botConfig.adminUrl }]
-          ]
-        };
+      // ── CANCELAR RECHAZO (individual o grupo) ──
+      if (data.startsWith('cancelreject_') || data.startsWith('cancelrjgrp_')) {
+        const appInstance = storeApps[storeName];
+        let orderId = '';
+        if (data.startsWith('cancelreject_')) {
+          orderId = data.replace('cancelreject_', '');
+        } else {
+          const rest = data.substring('cancelrjgrp_'.length);
+          const lastIdx = rest.lastIndexOf('_');
+          orderId = lastIdx !== -1 ? rest.substring(lastIdx + 1) : '';
+        }
+        let restoredOrder = { id: orderId };
+        if (orderId && appInstance) {
+          try {
+            const oSnap = await appInstance.database().ref('orders/' + orderId).once('value');
+            if (oSnap.val()) restoredOrder = { ...oSnap.val(), id: orderId };
+          } catch(e) {}
+        }
+        const newMarkup = buildOrderPendingMarkup(restoredOrder, botConfig);
         try {
           await botConfig.bot.editMessageReplyMarkup(newMarkup, { chat_id: chatId, message_id: messageId });
         } catch(e) { console.error(`[${storeName}] Error editando markup en cancelreject:`, e.message); }
         return;
       }
 
-      // ── MOTIVO DE RECHAZO ──
+      // ── APROBAR TODO EL GRUPO (Compra Múltiple) ──
+      if (data.startsWith('approvegrp_')) {
+        const groupId = data.substring('approvegrp_'.length);
+        const appInstance = storeApps[storeName];
+        const grpLock = `grp_${groupId}`;
+        if (telegramLocks.has(grpLock)) {
+          try { await botConfig.bot.answerCallbackQuery(query.id, { text: '⏳ Ya se está aprobando este grupo...' }); } catch(e){}
+          return;
+        }
+        telegramLocks.add(grpLock);
+        try {
+          const groupOrders = await getGroupOrdersByGroupId(appInstance, groupId);
+          const pendingOrders = groupOrders.filter(o => o.status === 'pending' || o.status === 'processing');
+          if (pendingOrders.length === 0) {
+            await botConfig.bot.sendMessage(chatId, `⚠️ Todos los pedidos del grupo <code>${groupId}</code> ya fueron procesados.`, { parse_mode: 'HTML' }).catch(console.error);
+            return;
+          }
+          let approvedCount = 0;
+          for (const gOrder of pendingOrders) {
+            const res = await approveOrderFromTelegram(gOrder.id, storeName, botConfig, chatId, gOrder.telegramMessageId || (gOrder.id === groupOrders[0]?.id ? messageId : null));
+            if (res === 'completed' || res === 'processing') approvedCount++;
+          }
+          await botConfig.bot.sendMessage(
+            chatId,
+            `✅✅ <b>Compra Múltiple Procesada — Grupo #${groupId}</b>\n📦 Pedidos procesados: <b>${approvedCount} de ${groupOrders.length}</b>`,
+            { parse_mode: 'HTML' }
+          ).catch(console.error);
+        } catch(e) {
+          console.error(`[${storeName}] Error aprobando grupo ${groupId}:`, e.message);
+        } finally {
+          telegramLocks.delete(grpLock);
+        }
+        return;
+      }
+
+      // ── MOSTRAR MOTIVOS DE RECHAZO DE GRUPO ──
+      if (data.startsWith('rejectgrp_')) {
+        const rest = data.substring('rejectgrp_'.length);
+        const lastIdx = rest.lastIndexOf('_');
+        const groupId = lastIdx !== -1 ? rest.substring(0, lastIdx) : rest;
+        const originOrderId = lastIdx !== -1 ? rest.substring(lastIdx + 1) : '';
+        const newMarkup = {
+          inline_keyboard: [
+            [{ text: '💰 Monto Incompleto (Todo el grupo)', callback_data: `rjgrp_${groupId}_monto` }],
+            [{ text: '⚠️ Pago duplicado (Todo el grupo)', callback_data: `rjgrp_${groupId}_duplicado` }],
+            [{ text: '🖼️ Error captura (Todo el grupo)', callback_data: `rjgrp_${groupId}_captura` }],
+            [{ text: '🔍 Referencia no encontrada (Todo el grupo)', callback_data: `rjgrp_${groupId}_noref` }],
+            [{ text: '🚫 Rechazar todo el grupo', callback_data: `rjgrp_${groupId}_general` }],
+            [{ text: '🔙 Cancelar', callback_data: `cancelrjgrp_${groupId}_${originOrderId}` }]
+          ]
+        };
+        try {
+          await botConfig.bot.editMessageReplyMarkup(newMarkup, { chat_id: chatId, message_id: messageId });
+        } catch(e) { console.error(`[${storeName}] Error mostrando opciones de rechazo grupal:`, e.message); }
+        return;
+      }
+
+      // ── EJECUTAR RECHAZO DE TODO EL GRUPO ──
+      if (data.startsWith('rjgrp_')) {
+        const rest = data.substring('rjgrp_'.length);
+        const lastIdx = rest.lastIndexOf('_');
+        const groupId = rest.substring(0, lastIdx);
+        const reasonCode = rest.substring(lastIdx + 1);
+        const rejectMsg = resolveRejectMessage(reasonCode);
+        const appInstance = storeApps[storeName];
+        const grpLock = `grp_${groupId}`;
+        if (telegramLocks.has(grpLock)) return;
+        telegramLocks.add(grpLock);
+        try {
+          const groupOrders = await getGroupOrdersByGroupId(appInstance, groupId);
+          const pendingOrders = groupOrders.filter(o => o.status === 'pending');
+          let rejectedCount = 0;
+          for (const gOrder of pendingOrders) {
+            const res = await rejectOrderFromTelegram(gOrder.id, rejectMsg, storeName, botConfig, chatId, gOrder.telegramMessageId || null);
+            if (res === 'rejected') rejectedCount++;
+          }
+          await botConfig.bot.sendMessage(
+            chatId,
+            `❌❌ <b>Grupo #${groupId} Rechazado</b>\n📦 Pedidos rechazados: <b>${rejectedCount}</b>\n📝 Motivo: ${rejectMsg}`,
+            { parse_mode: 'HTML' }
+          ).catch(console.error);
+        } catch(e) {
+          console.error(`[${storeName}] Error rechazando grupo ${groupId}:`, e.message);
+        } finally {
+          telegramLocks.delete(grpLock);
+        }
+        return;
+      }
+
+      // ── MOTIVO DE RECHAZO INDIVIDUAL ──
       if (data.startsWith('rejectreason_')) {
         const rest = data.substring('rejectreason_'.length);
         const lastUnderscore = rest.lastIndexOf('_');
         const orderId = rest.substring(0, lastUnderscore);
         const reasonCode = rest.substring(lastUnderscore + 1);
-        const appInstance = storeApps[storeName];
 
         if (reasonCode === 'custom') {
            const forceReplyMarkup = {
@@ -2935,110 +3409,47 @@ Object.keys(bots).forEach(storeName => {
            return;
         }
 
-        let rejectMsg = 'Pedido rechazado';
-        if (reasonCode === 'monto') rejectMsg = '💰 Monto Incompleto';
-        else if (reasonCode === 'duplicado') rejectMsg = '⚠️ Pago duplicado';
-        else if (reasonCode === 'captura') rejectMsg = '🖼️ Error captura no cargó, enviar el pago nuevamente';
-        else if (reasonCode === 'noref') rejectMsg = '🔍 Referencia de pago no encontrada';
-        else if (reasonCode === 'general') rejectMsg = '🚫 Pedido rechazado';
-
-        try {
-          const dbRef = appInstance.database().ref('orders/' + orderId);
-          const snap = await dbRef.once('value');
-          const orderData = snap.val();
-
-          if (!orderData || orderData.status !== 'pending') {
-            try { await botConfig.bot.answerCallbackQuery(query.id, { text: '⚠️ Este pedido ya fue procesado.', show_alert: true }); } catch(e){}
-            return;
-          }
-
-          const statusHistory = orderData.statusHistory || [];
-          statusHistory.push({ status: 'rejected', timestamp: new Date().toISOString(), note: rejectMsg });
-
-          await dbRef.update({
-            status: 'rejected', adminNote: rejectMsg, rejectReason: rejectMsg,
-            updatedAt: new Date().toISOString(), statusHistory
-          });
-
-          // Reembolso si pagó con monedero
-          if (orderData.paymentMethodId === 'wallet' && orderData.userId && orderData.productType !== 'wallet-recharge') {
-            try {
-              const walletRef = appInstance.database().ref('users/' + orderData.userId + '/wallet');
-              const walletSnap = await walletRef.once('value');
-              const amountToRefund = parseFloat(orderData.priceUsd || 0);
-              await walletRef.set((parseFloat(walletSnap.val() || 0)) + amountToRefund);
-              await appInstance.database().ref('users/' + orderData.userId + '/transactions').push({
-                id: Date.now().toString(), type: 'deposit', amount: amountToRefund,
-                description: `Pago reembolsado por pedido rechazado (#${orderData.id})`, date: Date.now()
-              });
-              console.log(`💸 Reembolso de $${amountToRefund} aplicado a ${orderData.userId}`);
-            } catch(e) { console.error('Error reembolsando monedero:', e); }
-          }
-          
-          try {
-            if (orderData.userId) {
-              const isWallet = orderData.productType === 'wallet-recharge';
-              await notifyAndPushUser(appInstance, orderData.userId, {
-                title: isWallet ? 'Recarga Rechazada ❌' : 'Pedido Rechazado ❌',
-                body: isWallet 
-                  ? `Tu solicitud de recarga de monedero por $${parseFloat(orderData.priceUsd||0).toFixed(2)} ha sido rechazada. Nota: ${rejectMsg}`
-                  : `Tu pedido de ${orderData.productName} ha sido rechazado. Nota: ${rejectMsg}`,
-                type: isWallet ? 'wallet' : 'order',
-                url: `/index.html?view=tracking&order=${orderData.id}`,
-                tag: 'order-' + orderData.id
-              });
-              console.log(`🔔 Notificación de rechazo enviada al usuario ${orderData.userId}`);
-            }
-          } catch(e) { console.error('Error enviando notificación de rechazo:', e); }
-
-          const newMarkup = {
-            inline_keyboard: [
-              [{ text: `❌ ${rejectMsg.toUpperCase()}`, callback_data: 'noop' }],
-              [{ text: '🔍 Abrir Panel Admin', url: botConfig.adminUrl }]
-            ]
-          };
-          try { await botConfig.bot.editMessageReplyMarkup(newMarkup, { chat_id: chatId, message_id: messageId }); } catch(e) {
-            console.error(`[${storeName}] Error editando markup en rejectreason:`, e.message);
-          }
-          console.log(`❌ [${storeName}] Pedido #${orderId} RECHAZADO: ${rejectMsg}`);
-        } catch(e) {
-          console.error(`[${storeName}] Error en rejectreason para #${orderId}:`, e.message);
+        const rejectMsg = resolveRejectMessage(reasonCode);
+        const result = await rejectOrderFromTelegram(orderId, rejectMsg, storeName, botConfig, chatId, messageId);
+        if (result === 'already_processed') {
+          try { await botConfig.bot.answerCallbackQuery(query.id, { text: '⚠️ Este pedido ya fue procesado.', show_alert: true }); } catch(e){}
         }
         return;
       }
 
-      // ── APROBAR / RECHAZAR (mostrar motivos) ──
+      // ── APROBAR / RECHAZAR INDIVIDUAL ──
       const action = data.split('_')[0];
       const orderId = data.substring(action.length + 1);
       const appInstance = storeApps[storeName];
 
-      if (telegramLocks.has(orderId)) {
-        console.log(`[${storeName}] ⏳ Bloqueado por telegramLocks:`, orderId);
-        try { await botConfig.bot.answerCallbackQuery(query.id, { text: '⏳ Ya se está procesando este pedido...' }); } catch(e){}
-        return;
-      }
-      telegramLocks.add(orderId);
-      console.log(`[${storeName}] 🔒 Lock activado para:`, orderId);
-
-      try {
-        console.log(`[${storeName}] 📡 Consultando Firebase para el pedido:`, orderId);
-        const dbRef = appInstance.database().ref('orders/' + orderId);
-        const snap = await dbRef.once('value');
-        const orderData = snap.val();
-
-        if (!orderData || (orderData.status !== 'pending' && orderData.status !== 'processing')) {
-          console.log(`[${storeName}] ⚠️ Pedido no existe o ya finalizado: #${orderId} (status: ${orderData?.status})`);
-          try {
-            await botConfig.bot.editMessageReplyMarkup(
-              { inline_keyboard: [[{ text: '⚠️ Pedido ya procesado o no existe', callback_data: 'noop' }], [{ text: '🔍 Abrir Panel Admin', url: botConfig.adminUrl }]] },
-              { chat_id: chatId, message_id: messageId }
-            );
-          } catch(e) {}
+      if (action === 'approve') {
+        if (telegramLocks.has(orderId)) {
+          console.log(`[${storeName}] ⏳ Bloqueado por telegramLocks:`, orderId);
+          try { await botConfig.bot.answerCallbackQuery(query.id, { text: '⏳ Ya se está procesando este pedido...' }); } catch(e){}
           return;
         }
+        await approveOrderFromTelegram(orderId, storeName, botConfig, chatId, messageId);
+        return;
+      }
 
-        if (action === 'reject') {
-          // Mostrar menú de motivos de rechazo
+      if (action === 'reject') {
+        if (telegramLocks.has(orderId)) {
+          try { await botConfig.bot.answerCallbackQuery(query.id, { text: '⏳ Ya se está procesando este pedido...' }); } catch(e){}
+          return;
+        }
+        telegramLocks.add(orderId);
+        try {
+          const snap = await appInstance.database().ref('orders/' + orderId).once('value');
+          const orderData = snap.val();
+          if (!orderData || (orderData.status !== 'pending' && orderData.status !== 'processing')) {
+            try {
+              await botConfig.bot.editMessageReplyMarkup(
+                { inline_keyboard: [[{ text: '⚠️ Pedido ya procesado o no existe', callback_data: 'noop' }], [{ text: '🔍 Abrir Panel Admin', url: botConfig.adminUrl }]] },
+                { chat_id: chatId, message_id: messageId }
+              );
+            } catch(e) {}
+            return;
+          }
           console.log(`[${storeName}] ❌ Mostrando opciones de rechazo para:`, orderId);
           const newMarkup = {
             inline_keyboard: [
@@ -3051,136 +3462,12 @@ Object.keys(bots).forEach(storeName => {
               [{ text: '🔙 Cancelar', callback_data: `cancelreject_${orderId}` }]
             ]
           };
-          try {
-            await botConfig.bot.editMessageReplyMarkup(newMarkup, { chat_id: chatId, message_id: messageId });
-            console.log(`[${storeName}] ✨ Opciones de rechazo enviadas para #${orderId}.`);
-          } catch(e) { console.error(`[${storeName}] Error mostrando opciones de rechazo:`, e.message); }
-
-        } else if (action === 'approve') {
-          console.log(`[${storeName}] ✅ Procesando aprobación para:`, orderId);
-          let newStatus = 'completed';
-          let buttonText = '✅ PEDIDO APROBADO';
-          let adminNote = 'Recarga exitosa';
-
-          // Mostrar botón de cargando mientras procesa la API (solo si tiene apiProvider)
-          const hasApi = orderData.apiProvider !== undefined && orderData.apiProvider !== null && orderData.apiProvider !== '' && orderData.apiProductId !== undefined && orderData.apiProductId !== null && orderData.apiProductId !== '';
-          if (hasApi) {
-            try {
-              await botConfig.bot.editMessageReplyMarkup(
-                { inline_keyboard: [[{ text: '⏳ Procesando recarga...', callback_data: 'noop' }], [{ text: '🔍 Abrir Panel Admin', url: botConfig.adminUrl }]] },
-                { chat_id: chatId, message_id: messageId }
-              );
-            } catch(e) {}
-
-            console.log(`[${storeName}] 🤖 Pedido tiene API configurada, intentando procesar...`);
-            try {
-              const apiRes = await processApiTopupFromTelegram(orderData, appInstance);
-              console.log(`[${storeName}] 🤖 Respuesta API:`, apiRes);
-              if (apiRes.status === 'no-api') {
-                // Admin aprobó manualmente un producto sin API válida → completar directamente
-                newStatus = 'completed';
-                buttonText = '✅ PEDIDO APROBADO';
-                adminNote = 'Recarga exitosa';
-              } else {
-                newStatus = apiRes.status;
-                buttonText = apiRes.msg;
-                adminNote = apiRes.dbNote || adminNote;
-                if (apiRes.apiOrderId) orderData.apiOrderId = apiRes.apiOrderId;
-              }
-            } catch(e) { console.error(`[${storeName}] Error en API desde bot:`, e); }
-          }
-
-          const statusHistory = orderData.statusHistory || [];
-          statusHistory.push({ status: newStatus, timestamp: new Date().toISOString(), note: adminNote });
-
-          console.log(`[${storeName}] 💾 Actualizando BD a status:`, newStatus);
-          const tgOrderUpdate = {
-            status: newStatus, adminNote, updatedAt: new Date().toISOString(), statusHistory
-          };
-          if (orderData.apiOrderId) tgOrderUpdate.apiOrderId = orderData.apiOrderId;
-          await dbRef.update(tgOrderUpdate);
-
-          const finalMarkup = {
-            inline_keyboard: [
-              [{ text: buttonText, callback_data: 'noop' }],
-              [{ text: '🔍 Abrir Panel Admin', url: botConfig.adminUrl }]
-            ]
-          };
-          try {
-            await botConfig.bot.editMessageReplyMarkup(finalMarkup, { chat_id: chatId, message_id: messageId });
-          } catch(e) { console.error(`[${storeName}] Error actualizando markup final:`, e.message); }
-          console.log(`✅ [${storeName}] Pedido #${orderId} aprobado: ${buttonText}`);
-
-          if (newStatus === 'completed') {
-            await applyVipRewards(orderData, appInstance, storeName);
-            await applyWalletAndReferralRewards(orderData, appInstance, storeName);
-            
-            try {
-              if (orderData.userId) {
-                await notifyAndPushUser(appInstance, orderData.userId, {
-                  title: orderData.productType === 'wallet-recharge' ? 'Recarga Exitosa 💵' : 'Pedido Completado ✅',
-                  body: orderData.productType === 'wallet-recharge' ? `Tu recarga de monedero por $${parseFloat(orderData.priceUsd||0).toFixed(2)} ha sido procesada con éxito.` : `Tu pedido de ${orderData.productName} ha sido procesado con éxito.${adminNote ? ` Nota: ${adminNote}` : ''}`,
-                  type: orderData.productType === 'wallet-recharge' ? 'wallet' : 'order',
-                  url: `/index.html?view=tracking&order=${orderId}`,
-                  tag: 'order-' + orderId
-                });
-                console.log(`🔔 Notificación de aprobación enviada al usuario ${orderData.userId}`);
-              }
-            } catch(e) { console.error('Error enviando notificación de aprobación:', e); }
-          }
-
-          if (adminNote && (adminNote.includes('Código entregado') || adminNote.includes('Códigos entregados'))) {
-            const codeMsg = `🤖 <b>ENTREGA DE CÓDIGO — #${orderId}</b>\n\n${adminNote}`;
-            await botConfig.bot.sendMessage(chatId, codeMsg, { parse_mode: 'HTML' }).catch(console.error);
-          }
-
-          if (newStatus === 'rejected') {
-            try {
-              if (orderData.userId) {
-                await notifyAndPushUser(appInstance, orderData.userId, {
-                  title: 'Pedido Rechazado ❌',
-                  body: `Tu pedido de ${orderData.productName || 'producto'} ha sido rechazado. Nota: ${adminNote || 'Rechazado por API'}`,
-                  type: 'order',
-                  url: `/index.html?view=tracking&order=${orderId}`,
-                  tag: 'order-' + orderId
-                });
-                console.log(`🔔 Notificación de RECHAZO (API) enviada al usuario ${orderData.userId}`);
-              }
-            } catch (e) {
-              console.error('Error enviando notificación de rechazo (API):', e);
-            }
-          }
-
-          if (newStatus === 'processing') {
-            try {
-              if (orderData.userId) {
-                await notifyAndPushUser(appInstance, orderData.userId, {
-                  title: 'Pedido en Proceso ⚙️',
-                  body: `Tu pedido de ${orderData.productName || 'producto'} ahora está: PROCESANDO ⚙️.`,
-                  type: 'order',
-                  url: `/index.html?view=tracking&order=${orderId}`,
-                  tag: 'order-' + orderId
-                });
-                console.log(`🔔 Notificación de PROCESANDO enviada al usuario ${orderData.userId}`);
-              }
-            } catch (e) {
-              console.error('Error enviando notificación de proceso:', e);
-            }
-
-            pollApiStatus(orderId, orderData, appInstance, storeName, chatId, messageId);
-          }
+          await botConfig.bot.editMessageReplyMarkup(newMarkup, { chat_id: chatId, message_id: messageId });
+        } catch(e) {
+          console.error(`[${storeName}] Error mostrando opciones de rechazo para #${orderId}:`, e.message);
+        } finally {
+          telegramLocks.delete(orderId);
         }
-      } catch (e) {
-        console.error(`[${storeName}] Error procesando callback para #${orderId}:`, e.message);
-        try {
-          await botConfig.bot.editMessageReplyMarkup(
-            { inline_keyboard: [[{ text: '❌ Error interno — intenta de nuevo', callback_data: 'noop' }], [{ text: '🔍 Abrir Panel Admin', url: botConfig.adminUrl }]] },
-            { chat_id: chatId, message_id: messageId }
-          );
-        } catch(err) {}
-      } finally {
-        telegramLocks.delete(orderId);
-        console.log(`[${storeName}] 🔓 Lock liberado para:`, orderId);
       }
     } catch (criticalError) {
       console.error(`[${storeName}] 💥 ERROR CRÍTICO en callback_query:`, criticalError.message);
