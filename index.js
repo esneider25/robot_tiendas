@@ -1828,13 +1828,7 @@ async function syncTelegramStatus(orderId, order, storeName) {
          [{ text: '🔍 Abrir Panel Admin', url: storeConfig.adminUrl }]
       ];
     } else {
-      inline_keyboard = [
-         [
-           { text: '✅ Aprobar', callback_data: `approve_${orderId}` },
-           { text: '❌ Rechazar', callback_data: `reject_${orderId}` }
-         ],
-         [{ text: '🔍 Abrir Panel Admin', url: storeConfig.adminUrl }]
-      ];
+      inline_keyboard = buildOrderPendingMarkup({ ...order, id: orderId }, storeConfig).inline_keyboard;
     }
   }
 
@@ -4268,15 +4262,7 @@ async function repairFrozenButtons() {
         if (orderData.paymentMethodId === 'wallet') continue;
 
         try {
-          const repairMarkup = {
-            inline_keyboard: [
-              [
-                { text: '✅ Aprobar', callback_data: `approve_${orderId}` },
-                { text: '❌ Rechazar', callback_data: `reject_${orderId}` }
-              ],
-              [{ text: '🔍 Abrir Panel Admin', url: botConfig.adminUrl }]
-            ]
-          };
+          const repairMarkup = buildOrderPendingMarkup({ ...orderData, id: orderId }, botConfig);
           await botConfig.bot.editMessageReplyMarkup(
             repairMarkup,
             { chat_id: botConfig.chatId, message_id: orderData.telegramMessageId }
